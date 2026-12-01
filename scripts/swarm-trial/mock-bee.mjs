@@ -39,14 +39,22 @@ export async function startMockBee(files, opts = {}) {
     }
     byRef.set(ref, body)
   }
+  // Like the public Bee gateways, let a browser app (the v1 Explorer) GET from any
+  // origin. Only reads are served.
+  const cors = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET' }
   const server = createServer((req, res) => {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { ...cors, 'access-control-allow-headers': '*' }).end()
+      return
+    }
     const match = /^\/bzz\/([0-9a-f]{64})\/$/.exec(req.url ?? '')
     const body = match ? byRef.get(match[1]) : undefined
     if (req.method !== 'GET' || !body) {
-      res.writeHead(404).end('not found')
+      res.writeHead(404, cors).end('not found')
       return
     }
     res.writeHead(200, {
+      ...cors,
       'content-type': 'application/octet-stream',
       'content-length': body.length,
     })

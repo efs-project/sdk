@@ -80,8 +80,26 @@ Swarm, and only the mirror URL goes on-chain.
 
 ## Explorer read-back
 
-The v1 Explorer (contracts PR #64) is checked by the EFS v1 Dev against the fork holding
-the trial data. Their steps go here: _pending_.
+The v1 Explorer (efs-project/contracts PR #64, owned by the EFS v1 Dev) is checked
+against the fork holding the trial data. These steps are a DRAFT until #64 merges.
+
+With #64, the Explorer checks every external mirror (https, ipfs, ar, and native `bzz://`)
+against the winning author's `contentHash` before showing it:
+- **A mismatch:** refused.
+- **No claim, or an unreadable one:** "Unverified".
+- **Native `bzz://` with no claim:** download-only, behind an explicit unchecked button.
+
+Steps:
+1. Run the Explorer with `NEXT_PUBLIC_SWARM_GATEWAY=<Bee API origin>`.
+   - For the mock Bee (a local `http://` origin), also set
+     `NEXT_PUBLIC_SWARM_GATEWAY_ALLOW_LOCAL_HTTP=1`, which admits localhost only.
+   - The mock Bee sends the CORS headers the browser needs.
+2. Open `/#<chain>/swarm-trial/<file>?lenses=<writer>` for each file.
+3. Expect a "Swarm" (`/bzz/` files) or "HTTPS" (`/https/` file) badge, "Verified", and
+   the preview. The router opens the newest tier-4 mirror, so `/bzz/kite.txt` opens as
+   Swarm.
+4. Wrong bytes: point the gateway at the liar mock Bee. Expect "doesn't match the
+   publisher's fingerprint", with no preview and no save.
 
 ## Live run (later, only once each step is approved)
 
