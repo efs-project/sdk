@@ -81,10 +81,21 @@ Swarm, and only the mirror URL goes on-chain.
 ## Explorer read-back
 
 The v1 Explorer (`packages/nextjs` in efs-project/contracts; Swarm support is contracts
-PR #64, by the EFS v1 Dev; the steps below describe that PR) checks every external mirror against the winning author's
-`contentHash` before showing it. This section folds in the Explorer runbook from that PR
-(`docs/SWARM-RUNBOOK.md` @ b549c00). The behaviour is specified in contracts
-`specs/overview.md` ("Fingerprint checks", "Swarm in the v1 Explorer").
+PR #64, by the EFS v1 Dev) checks every external mirror against the winning author's
+`contentHash` before showing it. This section folds in the Explorer runbook from that PR;
+the Explorer's own runbook is the contracts repo's
+[`docs/SWARM-RUNBOOK.md`](https://github.com/efs-project/contracts/blob/main/docs/SWARM-RUNBOOK.md)
+(merged with #64 as 816f836). This file is the single end-to-end runbook. The behaviour is
+specified in contracts `specs/overview.md` ("Fingerprint checks", "Swarm in the v1
+Explorer").
+
+**Deliberate asymmetry; don't make it consistent.** `https`, `ipfs` and `ar` mirrors
+*fail open*: anything but a mismatch is shown, badged "Not checked" when there is no
+usable claim. Live Sepolia already holds 67 curated files whose `contentHash` is a legacy
+bare-`0x` claim, which is not evidence of tampering. Swarm *fails closed*: only a
+verified copy is shown, because there is no legacy Swarm content to break. Both go
+through one shared check (`checkMirrorBytes`) and one policy (`mirrorAction`) in the
+Explorer.
 
 **Build.** `NEXT_PUBLIC_SWARM_GATEWAY` must be a Bee **API** origin: it must allow a CORS
 GET from the Explorer's origin and serve `GET /bzz/<root>/`. (`https://gateway.ethswarm.org`
