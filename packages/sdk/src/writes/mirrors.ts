@@ -32,7 +32,7 @@
 import type { Address, Hex } from 'viem'
 import type { EfsDeployment } from '../chain/deployments.js'
 import { EfsError } from '../errors.js'
-import { summarizeUri, transportKeyForScheme } from '../mirror/transport.js'
+import { summarizeUri, transportAnchorSegment, transportKeyForScheme } from '../mirror/transport.js'
 import { read } from '../reads/context.js'
 import type { ReadPublicClient } from '../reads/context.js'
 import { scanActiveMirrors } from '../reads/mirror-scan.js'
@@ -133,7 +133,7 @@ export async function resolveMirrorTransport(
   // is not always the map key: web3:// bytes live under the anchor named `onchain` (key
   // `web3`). A missing anchor throws `ParentNotFoundError` from the path walk — re-thrown
   // as the typed MissingTransport so the caller gets one stable code.
-  const segment = key === 'web3' ? 'onchain' : key
+  const segment = transportAnchorSegment(key)
   try {
     return await resolvePathToAnchor(
       publicClient,
@@ -142,7 +142,7 @@ export async function resolveMirrorTransport(
     )
   } catch (cause) {
     throw new EfsError(
-      `efs.mirrors.add: no transport definition for scheme '${scheme}'. Pass an explicit \`transport\` (the on-chain /transports/${key} anchor UID), or use a deployment whose \`transports\` map records it (the deploy seeds these).`,
+      `efs.mirrors.add: no transport definition for scheme '${scheme}'. Pass an explicit \`transport\` (the on-chain /transports/${segment} anchor UID), or use a deployment whose \`transports\` map records it (the deploy seeds these).`,
       { code: 'MissingTransport', cause },
     )
   }

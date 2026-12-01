@@ -190,6 +190,18 @@ export function transportKeyForScheme(scheme: string): string {
   return lower === 'ar' ? 'arweave' : lower
 }
 
+/**
+ * The `/transports/<segment>` anchor NAME for a transport key. Anchors are named
+ * after the storage network, which isn't always the scheme: `web3://` bytes live
+ * under `onchain`, and `bzz://` (Swarm) under `swarm` (ADR-0021). Every other
+ * key is its own segment.
+ */
+export function transportAnchorSegment(key: string): string {
+  if (key === 'web3') return 'onchain'
+  if (key === 'bzz') return 'swarm'
+  return key
+}
+
 /** Normalize a caller's `transports` entry, accepting the network names too:
  * `ar` → `arweave` and `swarm` → `bzz`. */
 export function normalizeTransportName(name: string): string {

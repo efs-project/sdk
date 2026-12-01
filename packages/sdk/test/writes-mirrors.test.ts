@@ -383,6 +383,26 @@ describe('resolveMirrorTransport', () => {
     expect(segments).toEqual(['transports', 'https'])
   })
 
+  it('a bzz:// mirror resolves the anchor named after the network, /transports/swarm (ADR-0021)', async () => {
+    const SWARM_ANCHOR = uid(0x5a42)
+    const segments: string[] = []
+    const out = await resolveMirrorTransport(
+      makeReadClient((fn, args) => {
+        if (fn === 'rootAnchorUID') return uid(0x1)
+        if (fn === 'resolvePath') {
+          segments.push(args[1] as string)
+          return SWARM_ANCHOR
+        }
+        return uid(0)
+      }) as never,
+      deployment,
+      `bzz://${'ab'.repeat(32)}/`,
+      undefined,
+    )
+    expect(out).toBe(SWARM_ANCHOR)
+    expect(segments).toEqual(['transports', 'swarm'])
+  })
+
   it('throws MissingTransport when neither the map nor the on-chain anchor resolves', async () => {
     await expect(
       resolveMirrorTransport(

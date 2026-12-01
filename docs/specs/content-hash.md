@@ -128,10 +128,11 @@ and redacts it from every error. The rule is deliberately broad: any token of a 
 with 128 or more hex digits is refused (an unrelated SHA-512 filename too); `data:` is
 exempt. A key re-encoded as a base32 CID is not detected.
 
-**Transport anchor.** A MIRROR's `transportDefinition` is a `/transports/<key>` anchor.
-For `bzz://` the SDK looks up `/transports/bzz`. Sepolia has none yet (December 2026; its
-name is being decided), so `efs.mirrors.add` / `fs.write` with a `bzz://` mirror fails
-with `MissingTransport` there unless you pass that anchor's UID explicitly. Do not pass
+**Transport anchor.** A MIRROR's `transportDefinition` is a `/transports/<name>` anchor,
+named after the network: for `bzz://` the SDK looks up **`/transports/swarm`** (as
+`web3://` uses `onchain`). Sepolia has none yet (December 2026), so `efs.mirrors.add` /
+`fs.write` with a `bzz://` mirror fails with `MissingTransport` there unless you pass that
+anchor's UID explicitly. Do not pass
 another transport's anchor UID: readers and explorers label the mirror by it. Until the
 anchor exists, record an HTTPS gateway link (`https://<gateway>/bzz/<ref>/`) under
 `/transports/https`; the SDK reads and verifies it like any HTTPS mirror.

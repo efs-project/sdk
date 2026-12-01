@@ -24,7 +24,7 @@ import { indexerAbi } from '../chain/abi/indexer.js'
 import type { EfsDeployment } from '../chain/deployments.js'
 import { hashContent } from '../content/hash.js'
 import { EfsError, WalletRequired } from '../errors.js'
-import { TRANSPORT, transportKeyForScheme } from '../mirror/transport.js'
+import { TRANSPORT, transportAnchorSegment, transportKeyForScheme } from '../mirror/transport.js'
 import { type CanonicalName, decodeName } from '../names/segment.js'
 import {
   ParentNotFoundError,
@@ -121,7 +121,7 @@ async function transportDefinitionFor(
   // `onchain` (the `transports` map key is `web3`, but the bootstrap anchor is `onchain` —
   // see test/fixtures/local-deployment.ts). A missing anchor throws ParentNotFoundError
   // from the path walk — re-thrown as the typed MissingTransport.
-  const segment = key === 'web3' ? 'onchain' : key
+  const segment = transportAnchorSegment(key)
   try {
     return await resolvePathToAnchor(
       publicClient as never,
