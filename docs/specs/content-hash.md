@@ -74,6 +74,22 @@ The SDK never emits a bare `'verified'` that an attacker's lens could satisfy.
   `contentType` PROPERTY only. A CID is a *locator*, never a verification input in
   the engine (a raw CIDv1 shares the canonical digest; dag-pb/chunked CIDs do not).
 
+## Reading a v1 Swarm mirror
+
+A public `bzz://<64 lowercase hex>/` MIRROR names a Swarm root, **not** the SHA-256 of the file. The final slash is optional in the locator; the SDK requests `/bzz/<ref>/` from the Bee gateway. The existing EFS `contentHash` still authenticates the returned file bytes relative to the winning lens. A match says nothing about future availability, replication, or the lifetime of a postage stamp.
+
+```ts
+const bytes = await efs.fs.readBytes('/docs/readme.txt', {
+  lens: author,
+  swarmGateways: ['https://bee.example.org'], // replace with your direct Bee HTTPS origin
+  transports: ['bzz', 'https'], // optional: prefer Swarm, then fall back to HTTPS
+})
+```
+
+There is no built-in Bee gateway. Use canonical HTTPS origins (no credentials, base path, query, or fragment). Without a configured gateway this mirror is skipped; a redirect or transport failure advances to the next gateway. As with other transports, a response whose bytes mismatch the claim is reported as a mismatch (`readBytes` throws), not quietly retried. With no `transports` option, SDK reads keep the view's scan order (oldest active first within the newest 500 raw mirror slots). This adds no on-chain priority or default gateway.
+
+The reader handles unencrypted roots only, not member paths or ENS/feed-specific lookup. Root syntax alone cannot prove what a remote manifest contains. Other public `bzz://` names and member paths can still be carried as opaque mirror URIs for other clients. Never publish a decryption key, credentials or access token in a mirror. This SDK change neither uploads bytes nor creates a `/transports/bzz` anchor; an existing deployment needs a suitable transport anchor before registering a native mirror.
+
 ## Dedup / interning lookups
 
 Value-keyed lookups (`valueHash` = keccak of the *string*) must key on the canonical

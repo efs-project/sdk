@@ -12,6 +12,7 @@ import {
   resolveTransport,
   summarizeUri,
 } from '../src/mirror/index.js'
+import { validateMirrorUri } from '../src/writes/edge.js'
 
 const enc = (s: string) => new TextEncoder().encode(s)
 
@@ -42,6 +43,105 @@ function mockResponse(
 }
 
 describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
+  it('bzz root is resolved only via explicit HTTPS Bee origins and preserves its root slash', () => {
+    const ref = 'ab'.repeat(32)
+    for (const uri of [`bzz://${ref}`, `bzz://${ref}/`]) {
+      const locator = resolveTransport(uri)
+      expect(locator.scheme).toBe('bzz')
+      expect(locator.httpUrls()).toEqual([])
+      expect(locator.httpUrls({ swarmGateways: ['https://bee.example/'] })[0]?.href).toBe(
+        `https://bee.example/bzz/${ref}/`,
+      )
+      for (const origin of [
+        'http://bee.example',
+        'https://user:pass@bee.example',
+        'https://bee.example/path',
+        'https://bee.example/?token=1',
+      ]) {
+        expect(() => locator.httpUrls({ swarmGateways: [origin] })).toThrow()
+      }
+    }
+  })
+
+  it('rejects non-root, non-hex and key-bearing bzz locators without logging their secrets', async () => {
+    const ref = 'ab'.repeat(32)
+    for (const tail of [
+      'myname.eth',
+      `${ref}/entry`,
+      `${ref}/%2e%2e/x`,
+      `${ref}?q`,
+      `${ref}#k`,
+      `user@${ref}`,
+      `${ref}\n`,
+    ]) {
+      expect(() => resolveTransport(`bzz://${tail}`)).toThrow()
+    }
+    const key = 'cd'.repeat(32)
+    const encrypted = `bzz://${ref}${key}`
+    expect(() => validateMirrorUri(encrypted, 'preflight')).toThrow(/redacted/)
+    const result = await fetchVerified([encrypted], undefined).catch((error: Error) => error)
+    expect(result).toBeInstanceOf(AllMirrorsFailedError)
+    expect(result).toMatchObject({ attempts: [{ scheme: 'bzz' }] })
+    expect(String(result)).not.toContain(key)
+    expect(JSON.stringify(result)).not.toContain(key)
+  })
+
+  it('keeps opaque public bzz paths writable but never puts keys or credentials in a mirror', () => {
+    const ref = 'ab'.repeat(32)
+    expect(() => validateMirrorUri(`bzz://${ref}/readme.md`, 'preflight')).not.toThrow()
+    expect(() => validateMirrorUri('bzz://myname.eth/readme.md', 'preflight')).not.toThrow()
+    for (const uri of [
+      `bzz://${ref}${ref}/file`,
+      `bzz://user:pass@${ref}/`,
+      `bzz://${ref}/?token=private`,
+    ]) {
+      expect(() => validateMirrorUri(uri, 'preflight')).toThrow()
+    }
+  })
+
+  it('bzz without a gateway tries other mirrors without contacting a Bee node', async () => {
+    const uri = `bzz://${'ab'.repeat(32)}/`
+    const fetchImpl = vi.fn()
+    for (const opts of [
+      {},
+      { swarmGateways: [] },
+      { swarmGateways: ['https://user:secret@bee.example'] },
+    ]) {
+      const out = await fetchVerified([uri, 'data:,ok'], hashContent(enc('ok')), {
+        ...opts,
+        fetchImpl,
+      })
+      expect(out.verification).toBe('matches-author')
+      expect(out.mirrorUsed).toBe('data:,ok')
+      if (!opts.swarmGateways?.length) expect(out.attempts[0]?.reason).toContain('swarmGateways')
+      expect(JSON.stringify(out.attempts)).not.toContain('secret')
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('bzz moves to the next configured gateway instead of following redirects', async () => {
+    const ref = 'ab'.repeat(32)
+    const called: string[] = []
+    const fetchImpl = (async (url: string) => {
+      called.push(url)
+      if (url.startsWith('https://first.example/')) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://elsewhere.example/private' },
+        })
+      }
+      return new Response('ok')
+    }) as typeof fetch
+    const out = await fetchVerified([`bzz://${ref}/`], hashContent(enc('ok')), {
+      swarmGateways: ['https://first.example', 'https://second.example'],
+      fetchImpl,
+    })
+    expect(called).toEqual([
+      `https://first.example/bzz/${ref}/`,
+      `https://second.example/bzz/${ref}/`,
+    ])
+    expect(out.verification).toBe('matches-author')
+  })
   it('parses https:// to itself', () => {
     const r = resolveTransport('https://example.com/file.bin')
     expect(r.scheme).toBe(TRANSPORT.https)

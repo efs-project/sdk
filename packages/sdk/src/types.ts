@@ -195,6 +195,7 @@ export type ListOptions = ReadOptions & {
 export type TransportName =
   | 'web3'
   | 'arweave'
+  | 'bzz'
   | 'ipfs'
   | 'magnet'
   | 'https'
@@ -211,6 +212,8 @@ export type FetchOptions = {
   /** Arweave gateway origins (e.g. `https://arweave.net`), tried in order.
    * Overrides the built-in defaults for `ar://` mirror resolution. */
   arweaveGateways?: readonly string[]
+  /** Explicit HTTPS Bee origins for unencrypted bzz root references. No default. */
+  swarmGateways?: readonly string[]
   /**
    * Allow fetching from private/loopback/link-local hosts (disable the SSRF
    * guard). Default `false`. Set `true` ONLY when the caller has its own egress
@@ -925,6 +928,7 @@ export type OverviewOptions = ReadOptions &
     | 'transports'
     | 'ipfsGateways'
     | 'arweaveGateways'
+    | 'swarmGateways'
     | 'allowPrivateHosts'
     | 'allowHosts'
     | 'allowInsecureHttp'

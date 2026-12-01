@@ -849,6 +849,19 @@ export function validateMirrorUri(uri: string, verb: string): void {
       { code: 'MissingTransport' },
     )
   }
+  // Preserve the custom-transport write seam for public bzz names and member paths
+  // used by other readers. A MIRROR is public forever, even after revocation:
+  // never attest an encrypted reference (address + key) or credential-bearing URI.
+  if (scheme === 'bzz') {
+    const authority = /^bzz:\/\/([a-z0-9.-]+)(?:\/[^?#\\\s]*)?$/i.exec(uri)?.[1]
+    if (!authority || /^(?:0x)?[a-f0-9]{128}$/i.test(authority)) {
+      throw new EfsError(
+        `${verb}: refusing a non-public or malformed bzz locator (redacted). Do not publish decryption keys, credentials, queries or fragments in an EFS mirror.`,
+        { code: 'InvalidArgument' },
+      )
+    }
+    return
+  }
   // `ar` is the arweave alias and `http` is resolveTransport's OPT-IN insecure
   // variant (r3741983482) — neither is a TRANSPORT key, but both are schemes the
   // SDK structurally parses, so a malformed one must not slip through as a

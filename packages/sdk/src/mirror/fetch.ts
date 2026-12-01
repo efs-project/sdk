@@ -29,6 +29,7 @@ import {
   TRANSPORT,
   resolveTransport,
   summarizeUri,
+  uriScheme,
 } from './transport.js'
 
 /** Default per-attempt timeout (ms). */
@@ -261,6 +262,7 @@ async function finishResponse(
 async function fetchOne(
   url: URL,
   opts: FetchVerifiedOptions,
+  scheme: TransportName,
 ): Promise<{ bytes: Uint8Array; contentType?: string; finalUrl: string }> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES
@@ -301,6 +303,9 @@ async function fetchOne(
       }
 
       if (res.status >= 300 && res.status < 400) {
+        // A Bee read only contacts the explicitly configured roots, never a
+        // gateway's redirect destination. Let the next configured gateway win.
+        if (scheme === 'bzz') throw new Error('Bee gateway redirected; expected a direct response')
         if (hop >= MAX_REDIRECTS) throw new Error(`too many redirects (> ${MAX_REDIRECTS})`)
         const location = res.headers.get('location')
         if (!location) throw new Error(`HTTP ${res.status} redirect with no Location`)
@@ -397,7 +402,7 @@ export async function fetchVerified(
           : {}),
       })
     } catch (err) {
-      attempts.push({ uri: safeUri, scheme: 'https', reason: errMsg(err) })
+      attempts.push({ uri: safeUri, scheme: uriScheme(uri) ?? 'unknown', reason: errMsg(err) })
       continue
     }
 
@@ -483,7 +488,10 @@ export async function fetchVerified(
       attempts.push({
         uri: safeUri,
         scheme: resolved.scheme,
-        reason: `transport "${resolved.scheme}" has no HTTP resolution path`,
+        reason:
+          resolved.scheme === 'bzz'
+            ? 'no Bee gateway configured; pass swarmGateways with a direct HTTPS Bee origin'
+            : `transport "${resolved.scheme}" has no HTTP resolution path`,
       })
       continue
     }
@@ -522,7 +530,7 @@ export async function fetchVerified(
       opts.signal?.throwIfAborted()
 
       try {
-        const { bytes, contentType, finalUrl } = await fetchOne(url, opts)
+        const { bytes, contentType, finalUrl } = await fetchOne(url, opts, resolved.scheme)
         const verification = statusFor(bytes, expectedHash)
         return {
           bytes,

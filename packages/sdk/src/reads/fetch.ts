@@ -177,6 +177,7 @@ export async function fetchRef(
   const engineOpts: FetchVerifiedOptions = {
     ...(opts?.ipfsGateways !== undefined ? { ipfsGateways: opts.ipfsGateways } : {}),
     ...(opts?.arweaveGateways !== undefined ? { arweaveGateways: opts.arweaveGateways } : {}),
+    ...(opts?.swarmGateways !== undefined ? { swarmGateways: opts.swarmGateways } : {}),
     ...(opts?.allowPrivateHosts !== undefined ? { allowPrivateHosts: opts.allowPrivateHosts } : {}),
     ...(opts?.allowHosts !== undefined ? { allowlist: opts.allowHosts } : {}),
     ...(opts?.allowInsecureHttp !== undefined ? { allowInsecureHttp: opts.allowInsecureHttp } : {}),

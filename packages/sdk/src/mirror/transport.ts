@@ -26,6 +26,7 @@ import { DEFAULT_MAX_BYTES } from './fetch.js'
 export const TRANSPORT = {
   web3: 'web3',
   arweave: 'arweave',
+  bzz: 'bzz',
   ipfs: 'ipfs',
   magnet: 'magnet',
   https: 'https',
@@ -58,7 +59,13 @@ export type ResolveOptions = {
   ipfsGateways?: readonly string[]
   /** Arweave gateway origins (e.g. `https://arweave.net`), tried in order. */
   arweaveGateways?: readonly string[]
+  /** Explicit HTTPS Bee origins, without credentials or paths. No public default. */
+  swarmGateways?: readonly string[]
 }
+
+// Support only a public, unencrypted 32-byte bzz root reference.
+// A longer encrypted Swarm reference can include a decryption key.
+const BZZ_ROOT = /^bzz:\/\/([a-f0-9]{64})\/?$/
 
 /** A `data:` URI decoded inline — no network fetch is needed. */
 export type InlineData = {
@@ -114,6 +121,7 @@ export function summarizeUri(uri: string): string {
   // Normalizing HERE rather than at the call sites, deliberately: an earlier fix
   // passed `uri.trim()` at one caller and left every other one leaking.
   const trimmed = uri.trim()
+  if (/^bzz:/i.test(trimmed) && !BZZ_ROOT.test(trimmed)) return 'bzz:<unsupported locator redacted>'
   if (/^data:/i.test(trimmed)) {
     const comma = trimmed.indexOf(',')
     const meta = (comma === -1 ? trimmed : trimmed.slice(0, comma)).slice(0, 80)
@@ -255,6 +263,35 @@ export function resolveTransport(
 
     case 'ipfs':
       return resolveIpfs(uri)
+
+    case 'bzz': {
+      const ref = BZZ_ROOT.exec(uri)?.[1]
+      if (!ref) throw new UnsupportedUriError(uri, 'expected an unencrypted 64-hex bzz root')
+      return {
+        scheme: TRANSPORT.bzz,
+        uri,
+        httpUrls: (opts) =>
+          (opts?.swarmGateways ?? []).map((value) => {
+            // Reject credentials, base paths, queries, fragments and non-HTTPS origins.
+            // Avoid including the rejected config value (possibly a secret) in errors.
+            let base: URL
+            try {
+              base = new URL(value)
+            } catch {
+              throw new TypeError('expected an HTTPS Bee gateway origin')
+            }
+            if (
+              base.protocol !== 'https:' ||
+              (value !== base.origin && value !== `${base.origin}/`)
+            ) {
+              throw new TypeError(
+                'expected an HTTPS Bee gateway origin without credentials or a path',
+              )
+            }
+            return new URL(`/bzz/${ref}/`, base.origin)
+          }),
+      }
+    }
 
     case 'ar':
     case 'arweave':
