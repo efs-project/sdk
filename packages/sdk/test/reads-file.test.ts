@@ -691,6 +691,24 @@ describe('read + read(ref)', () => {
     ).rejects.toBeInstanceOf(ContentHashMismatch)
   })
 
+  it('strict readBytes succeeds from a later gateway after an earlier one served wrong bytes', async () => {
+    const ref = 'ab'.repeat(32)
+    const opts = {
+      lens: LENS,
+      swarmGateways: ['https://liar.example', 'https://honest.example'],
+      fetchImpl: (async (url: string) =>
+        new Response(
+          url.startsWith('https://liar.example/') ? 'tampered' : '# Hello EFS\n',
+        )) as typeof fetch,
+    }
+    const bytes = await readBytes(
+      ctxWithMirror(GOOD_HASH, `bzz://${ref}/`),
+      '/docs/readme.md',
+      opts,
+    )
+    expect(new TextDecoder().decode(bytes)).toBe('# Hello EFS\n')
+  })
+
   it('surfaces a hash MISMATCH as verification status, not a throw', async () => {
     const wrong = `f1220${'a'.repeat(64)}` // canonical FORM, wrong digest → mismatch
     const file = await read(ctxWithMirror(wrong), '/docs/readme.md', { lens: LENS })

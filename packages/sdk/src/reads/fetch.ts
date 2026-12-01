@@ -131,7 +131,7 @@ export async function fetchRef(
     // not just an allowlist (r3741656072). Filter to the allowed schemes, then
     // reorder by the caller's position (STABLE within a scheme, so the on-chain
     // priority still breaks ties between same-scheme mirrors). The engine takes
-    // the first mirror that yields bytes, so without this the caller's stated
+    // the first mirror that yields verified bytes, so without this the caller's stated
     // preference had no effect at all.
     const rank = new Map<string, number>()
     opts.transports.forEach((t, i) => {

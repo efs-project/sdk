@@ -381,6 +381,22 @@ export async function fetchVerified(
     )
   }
   const attempts: AttemptError[] = []
+  // A content-hash MISMATCH does not end the search (ADR-0020): a lying gateway
+  // or a stale mirror must not hide a later copy that verifies. Keep the FIRST
+  // mismatching result so a caller still gets those bytes, with status
+  // `mismatch`, when no source verifies. Other statuses (`malformed-claim`,
+  // `no-claim`) are properties of the claim, not of the bytes, so no other
+  // source can do better: those return at once.
+  let firstMismatch: FetchVerifiedResult | undefined
+  const settle = (
+    result: FetchVerifiedResult,
+    attempt: Omit<AttemptError, 'reason'>,
+  ): FetchVerifiedResult | undefined => {
+    if (result.verification !== 'mismatch') return result
+    attempts.push({ ...attempt, reason: 'content-hash mismatch: bytes do not match the claim' })
+    firstMismatch ??= result
+    return undefined
+  }
 
   for (const mirror of mirrors) {
     const uri = mirrorUri(mirror)
@@ -421,15 +437,20 @@ export async function fetchVerified(
         continue
       }
       const verification = statusFor(bytes, expectedHash)
-      return {
-        bytes,
-        verification,
-        ...(resolved.inline.contentType !== undefined
-          ? { contentType: resolved.inline.contentType }
-          : {}),
-        mirrorUsed: uri,
-        attempts,
-      }
+      const settled = settle(
+        {
+          bytes,
+          verification,
+          ...(resolved.inline.contentType !== undefined
+            ? { contentType: resolved.inline.contentType }
+            : {}),
+          mirrorUsed: uri,
+          attempts,
+        },
+        { uri: safeUri, scheme: resolved.scheme },
+      )
+      if (settled) return settled
+      continue
     }
 
     // web3:// — read the on-chain (SSTORE2) bytes via the injected reader, when one
@@ -466,7 +487,12 @@ export async function fetchVerified(
           continue
         }
         const verification = statusFor(bytes, expectedHash)
-        return { bytes, verification, mirrorUsed: uri, attempts }
+        const settled = settle(
+          { bytes, verification, mirrorUsed: uri, attempts },
+          { uri: safeUri, scheme: resolved.scheme },
+        )
+        if (settled) return settled
+        continue
       } catch (err) {
         attempts.push({ uri: safeUri, scheme: resolved.scheme, reason: errMsg(err) })
         continue
@@ -532,14 +558,19 @@ export async function fetchVerified(
       try {
         const { bytes, contentType, finalUrl } = await fetchOne(url, opts, resolved.scheme)
         const verification = statusFor(bytes, expectedHash)
-        return {
-          bytes,
-          verification,
-          ...(contentType !== undefined ? { contentType } : {}),
-          mirrorUsed: uri,
-          urlUsed: finalUrl,
-          attempts,
-        }
+        const settled = settle(
+          {
+            bytes,
+            verification,
+            ...(contentType !== undefined ? { contentType } : {}),
+            mirrorUsed: uri,
+            urlUsed: finalUrl,
+            attempts,
+          },
+          { uri: safeUri, url: summarizeUri(url.href), scheme: resolved.scheme },
+        )
+        if (settled) return settled
+        // Mismatch: try the next gateway / mirror (the attempt is already logged).
       } catch (err) {
         attempts.push({
           uri: safeUri,
@@ -556,6 +587,9 @@ export async function fetchVerified(
   // failure was logged and the loop advanced), the cancellation wins over the
   // mirror-outage framing.
   opts.signal?.throwIfAborted()
+  // Nothing verified, but something answered: return the first mismatching bytes
+  // (status `mismatch`) so forensic callers can inspect them; strict reads throw.
+  if (firstMismatch) return firstMismatch
   throw new AllMirrorsFailedError(attempts)
 }
 

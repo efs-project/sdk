@@ -55,7 +55,7 @@ Compact, scannable — one screen per ADR. Copy `_template.md`. The next number 
 - [ADR-0007 — Error model: viem-`BaseError`-grade typed tree](./0007-error-model.md)
 - [ADR-0008 — Public API shape, instantiation & semver policy](./0008-public-api-and-semver.md)
 - [ADR-0009 — Library-agnostic seam: viem core, ethers as an optional adapter](./0009-library-agnostic-seam.md)
-- [ADR-0010 — Off-chain fetch/verify/mirror engine](./0010-fetch-mirror-engine.md)
+- [ADR-0010 — Off-chain fetch/verify/mirror engine](./0010-fetch-mirror-engine.md) _(superseded in part by ADR-0020)_
 - [ADR-0011 — Build on the on-chain tag-exclusion filter + folder Overviews](./0011-onchain-filter-and-overviews.md)
 - [ADR-0012 — Reshape the deployments registry to the frozen 9-schema set](./0012-registry-reshape-to-frozen-nine-schema-set.md)
 - [ADR-0013 — Re-vendor the ERC-5219 `EFSBytesStore`; keep the direct chunk reader](./0013-onchain-store-erc5219-revendor-and-direct-reader.md)
@@ -65,3 +65,4 @@ Compact, scannable — one screen per ADR. Copy `_template.md`. The next number 
 - [ADR-0017 — REDIRECT writes complete the EFSIndexer indexing lifecycle](./0017-redirect-indexing-lifecycle.md)
 - [ADR-0018 — Deployment record precedence, view revisions, and the devnet entry](./0018-deployment-record-precedence-view-revisions-devnet.md)
 - [ADR-0019 — The EFS v1 profile boundary](./0019-efs-v1-profile-boundary.md)
+- [ADR-0020 — Fail over past a content-hash mismatch](./0020-fail-over-past-content-hash-mismatch.md)

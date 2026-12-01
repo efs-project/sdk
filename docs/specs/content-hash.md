@@ -70,6 +70,15 @@ The SDK never emits a bare `'verified'` that an attacker's lens could satisfy.
   documented `mismatch`; conversely a caller needing a tighter allocation bound
   must set `maxBytes` — the claim cannot provide it, so a `size: 1` claim still
   buffers up to the ceiling before reporting `mismatch`.)
+- **A mismatch does not end the search (ADR-0020):** the engine logs it in
+  `attempts` and tries the remaining gateways and mirrors; the first copy that
+  verifies wins. Only when none verifies does it return the first mismatching
+  bytes, and then always with status `mismatch` — never as the file: the strict
+  sugar (`readBytes`/`readText`/`readJson`) throws `ContentHashMismatch`, and a
+  caller of the forensic `read` must not present those bytes as the file.
+  `malformed-claim` and `no-claim` return at once (no other source can verify
+  against them). The declared-`size` check stays post-fetch: hash-matching bytes
+  are unique, so a size disagreement is a claim defect no other mirror can fix.
 - **No transport trust:** ignore the HTTP `Content-Type`; use the lens-resolved
   `contentType` PROPERTY only. A CID is a *locator*, never a verification input in
   the engine (a raw CIDv1 shares the canonical digest; dag-pb/chunked CIDs do not).
@@ -86,7 +95,7 @@ const bytes = await efs.fs.readBytes('/docs/readme.txt', {
 })
 ```
 
-There is no built-in Bee gateway. Use canonical HTTPS origins (no credentials, base path, query, or fragment). Without a configured gateway this mirror is skipped; a redirect or transport failure advances to the next gateway. As with other transports, a response whose bytes mismatch the claim is reported as a mismatch (`readBytes` throws), not quietly retried. With no `transports` option, SDK reads keep the view's scan order (oldest active first within the newest 500 raw mirror slots). This adds no on-chain priority or default gateway.
+There is no built-in Bee gateway. Use canonical HTTPS origins (no credentials, base path, query, or fragment). Without a configured gateway this mirror is skipped; a redirect, a transport failure or bytes that mismatch the claim all advance to the next gateway, then the next mirror (ADR-0020); if no copy verifies, the result is a `mismatch` and `readBytes` throws. With no `transports` option, SDK reads keep the view's scan order (oldest active first within the newest 500 raw mirror slots). This adds no on-chain priority or default gateway.
 
 The reader handles unencrypted roots only, not member paths or ENS/feed-specific lookup. Root syntax alone cannot prove what a remote manifest contains. Other public `bzz://` names and member paths can still be carried as opaque mirror URIs for other clients. Never publish a decryption key, credentials or access token in a mirror. This SDK change neither uploads bytes nor creates a `/transports/bzz` anchor; an existing deployment needs a suitable transport anchor before registering a native mirror.
 

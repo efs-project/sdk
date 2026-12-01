@@ -142,6 +142,66 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
     ])
     expect(out.verification).toBe('matches-author')
   })
+
+  // ADR-0020: a mismatch does not end the search.
+  it('a Bee gateway serving wrong bytes does not hide the next gateway that verifies', async () => {
+    const ref = 'ab'.repeat(32)
+    const called: string[] = []
+    const fetchImpl = (async (url: string) => {
+      called.push(url)
+      return new Response(url.startsWith('https://liar.example/') ? 'evil' : 'ok')
+    }) as typeof fetch
+    const out = await fetchVerified([`bzz://${ref}/`], hashContent(enc('ok')), {
+      swarmGateways: ['https://liar.example', 'https://honest.example'],
+      fetchImpl,
+    })
+    expect(called).toEqual([
+      `https://liar.example/bzz/${ref}/`,
+      `https://honest.example/bzz/${ref}/`,
+    ])
+    expect(out.verification).toBe('matches-author')
+    expect(new TextDecoder().decode(out.bytes)).toBe('ok')
+    expect(out.urlUsed).toBe(`https://honest.example/bzz/${ref}/`)
+    expect(out.attempts).toEqual([
+      expect.objectContaining({
+        url: `https://liar.example/bzz/${ref}/`,
+        scheme: 'bzz',
+        reason: expect.stringContaining('mismatch'),
+      }),
+    ])
+  })
+
+  it('a mismatching mirror falls through to a later mirror that verifies', async () => {
+    const out = await fetchVerified(['data:,stale', 'data:,ok'], hashContent(enc('ok')))
+    expect(out.verification).toBe('matches-author')
+    expect(out.mirrorUsed).toBe('data:,ok')
+    expect(out.attempts).toHaveLength(1)
+    expect(out.attempts[0]?.reason).toContain('mismatch')
+  })
+
+  it('when nothing verifies, returns the FIRST mismatching bytes with every attempt logged', async () => {
+    const out = await fetchVerified(['data:,first', 'data:,second'], hashContent(enc('ok')))
+    expect(out.verification).toBe('mismatch')
+    expect(new TextDecoder().decode(out.bytes)).toBe('first')
+    expect(out.mirrorUsed).toBe('data:,first')
+    expect(out.attempts.map((a) => a.reason)).toEqual([
+      expect.stringContaining('mismatch'),
+      expect.stringContaining('mismatch'),
+    ])
+  })
+
+  it('a claim that cannot verify any bytes (malformed / none) does not try more sources', async () => {
+    const fetchImpl = vi.fn(async () => new Response('ok'))
+    for (const claim of ['0xnot-a-multihash', undefined]) {
+      const out = await fetchVerified(['data:,first', 'https://example.com/second'], claim, {
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      })
+      expect(out.mirrorUsed).toBe('data:,first')
+      expect(out.verification).toBe(claim === undefined ? 'no-claim' : 'malformed-claim')
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
   it('parses https:// to itself', () => {
     const r = resolveTransport('https://example.com/file.bin')
     expect(r.scheme).toBe(TRANSPORT.https)
