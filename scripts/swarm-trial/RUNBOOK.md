@@ -81,7 +81,7 @@ Swarm, and only the mirror URL goes on-chain.
 ## Explorer read-back
 
 The v1 Explorer (`packages/nextjs` in efs-project/contracts; Swarm support is contracts
-PR #64, by the EFS v1 Dev) checks every external mirror against the winning author's
+PR #64, by the EFS v1 Dev; the steps below describe that PR) checks every external mirror against the winning author's
 `contentHash` before showing it. This section folds in the Explorer runbook from that PR
 (`docs/SWARM-RUNBOOK.md` @ b549c00). The behaviour is specified in contracts
 `specs/overview.md` ("Fingerprint checks", "Swarm in the v1 Explorer").
@@ -104,13 +104,25 @@ NEXT_PUBLIC_SWARM_GATEWAY=https://api.gateway.ethswarm.org yarn build
 - The Explorer reads `bzz://` **roots** only, not `bzz://<ref>/<path>` (shown as "can't
   open"). The SDK reads member paths too; this trial uses roots only.
 
-**Against the trial data.** Point the Explorer at the fork (`http://127.0.0.1:8565`,
-chainId 11155111, the live Sepolia addresses) and open
-`/#<chain>/swarm-trial/<tier>/<file>?lenses=<writer>`.
+**Against the trial data** (the v1 Dev's exact steps, read-only):
 
-- **Gateway for `/bzz/kite.txt`:** a public one (its reference is real).
-- **Gateway for the EIP files:** the honest mock Bee.
-- **Gateway for the wrong-bytes case:** the liar mock Bee.
+1. In contracts `packages/nextjs`, create `.env.local`:
+
+   ```
+   NEXT_PUBLIC_TARGET_CHAIN=sepolia
+   NEXT_PUBLIC_SEPOLIA_RPC_URL=http://127.0.0.1:8565
+   NEXT_PUBLIC_SWARM_GATEWAY=<gateway>
+   NEXT_PUBLIC_SWARM_GATEWAY_ALLOW_LOCAL_HTTP=1   # only for the localhost mock
+   ```
+
+2. Run `yarn dev -p 3000`. `NEXT_PUBLIC_` values are compiled in, so switching
+   gateways means editing `.env.local` and doing a hard reload.
+3. Open `http://localhost:3000/#sep/swarm-trial/<https|bzz>/<file>`. The default lenses
+   include the curator, so no `?lenses=` is needed.
+4. Gateway per file:
+   - `https://api.gateway.ethswarm.org` for the kite files;
+   - the honest mock Bee for the EIP files, then the liar for the refusal;
+   - `/https/kite.txt` doesn't depend on the Swarm gateway setting.
 
 | Case | Expected |
 | --- | --- |
@@ -136,7 +148,17 @@ apply to them.
 A 128-hex key-shaped link is refused as you type. The Explorer writes nothing unless a
 person presses Create.
 
-**Recorded result:** _pending the v1 Dev's pass against the trial data._
+**Recorded result (2026-12-01):** EFS v1 Dev, Explorer at contracts PR #64 head b549c00,
+local `yarn dev` against the Sepolia fork with the trial data, read-only. All cases pass.
+
+| File | Gateway | Result |
+| --- | --- | --- |
+| `/swarm-trial/https/kite.txt` | (HTTPS mirror) | **HTTPS** + **Fingerprint matches**, preview |
+| `/swarm-trial/bzz/kite.txt` | api.gateway.ethswarm.org | **Swarm** + **Fingerprint matches** (the newer bzz mirror wins), preview |
+| `/swarm-trial/bzz/eip-155.md` | honest mock Bee | **Swarm** + **Fingerprint matches**, markdown preview |
+| `/swarm-trial/bzz/erc-20.md` | honest mock Bee | **Swarm** + **Fingerprint matches**, preview |
+| `/swarm-trial/bzz/eip-155.md` | liar mock Bee | refused: "Not shown. The copy from 127.0.0.1:… doesn't match the publisher's fingerprint…", no preview, **Try again** |
+| `/swarm-trial/bzz/erc-20.md` | liar mock Bee | refused, no content shown |
 
 ## Live run (later, only once each step is approved)
 
