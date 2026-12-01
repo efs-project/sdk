@@ -12,6 +12,7 @@ import {
   resolveTransport,
   summarizeUri,
 } from '../src/mirror/index.js'
+import { containsSwarmKey } from '../src/mirror/transport.js'
 import { validateMirrorUri } from '../src/writes/edge.js'
 
 const enc = (s: string) => new TextEncoder().encode(s)
@@ -43,80 +44,174 @@ function mockResponse(
 }
 
 describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
-  it('bzz root is resolved only via explicit HTTPS Bee origins and preserves its root slash', () => {
-    const ref = 'ab'.repeat(32)
-    for (const uri of [`bzz://${ref}`, `bzz://${ref}/`]) {
-      const locator = resolveTransport(uri)
-      expect(locator.scheme).toBe('bzz')
-      expect(locator.httpUrls()).toEqual([])
-      expect(locator.httpUrls({ swarmGateways: ['https://bee.example/'] })[0]?.href).toBe(
-        `https://bee.example/bzz/${ref}/`,
-      )
-      for (const origin of [
-        'http://bee.example',
-        'https://user:pass@bee.example',
-        'https://bee.example/path',
-        'https://bee.example/?token=1',
-      ]) {
-        expect(() => locator.httpUrls({ swarmGateways: [origin] })).toThrow()
-      }
+  // ── Swarm (bzz://) ──────────────────────────────────────────────────────────
+  // ONE table drives both the write guard and the reader: a locator either
+  // confirms AND reads back, or is refused on write. (The PR's first cut let
+  // uppercase / 0x / truncated / ENS forms confirm and then fail every read.)
+  const REF = 'ab'.repeat(32)
+  const KEY = 'cd'.repeat(32)
+  const BZZ_TABLE: { uri: string; readable: boolean; why: string }[] = [
+    { uri: `bzz://${REF}`, readable: true, why: 'root, no slash' },
+    { uri: `bzz://${REF}/`, readable: true, why: 'root' },
+    { uri: `bzz://${REF}/docs/readme.md`, readable: true, why: 'member path' },
+    { uri: `bzz://${REF}/site/`, readable: true, why: 'member directory' },
+    { uri: `bzz://${REF.toUpperCase()}/`, readable: false, why: 'uppercase hex' },
+    { uri: `bzz://0x${REF}/`, readable: false, why: '0x prefix' },
+    { uri: `bzz://${REF.slice(2)}/`, readable: false, why: 'truncated (62 hex)' },
+    { uri: `bzz://${REF}a/`, readable: false, why: '65 hex' },
+    { uri: `bzz://${REF}//x`, readable: false, why: 'empty segment' },
+    { uri: `bzz://${REF}/a/../b`, readable: false, why: 'dot segment' },
+    { uri: `bzz://${REF}/%2e%2e/x`, readable: false, why: 'encoded dot segment' },
+    { uri: `bzz://${REF}/?q`, readable: false, why: 'query' },
+    { uri: `bzz://${REF}/#k`, readable: false, why: 'fragment' },
+    { uri: 'bzz://myname.eth/', readable: false, why: 'ENS name (mutable, unresolved)' },
+    { uri: `bzz://user@${REF}/`, readable: false, why: 'userinfo' },
+  ]
+
+  it.each(BZZ_TABLE)('bzz write and read agree: $why', ({ uri, readable }) => {
+    const write = () => validateMirrorUri(uri, 'preflight')
+    const parse = () => resolveTransport(uri)
+    if (readable) {
+      expect(write).not.toThrow()
+      expect(parse().scheme).toBe('bzz')
+    } else {
+      expect(write).toThrow()
+      expect(parse).toThrow()
     }
   })
 
-  it('rejects non-root, non-hex and key-bearing bzz locators without logging their secrets', async () => {
-    const ref = 'ab'.repeat(32)
-    for (const tail of [
-      'myname.eth',
-      `${ref}/entry`,
-      `${ref}/%2e%2e/x`,
-      `${ref}?q`,
-      `${ref}#k`,
-      `user@${ref}`,
-      `${ref}\n`,
-    ]) {
-      expect(() => resolveTransport(`bzz://${tail}`)).toThrow()
+  it('bzz resolves only through the configured gateways, keeping root slash and member path', () => {
+    expect(resolveTransport(`bzz://${REF}`).httpUrls()).toEqual([])
+    const urls = (uri: string, swarmGateways: string[]) =>
+      resolveTransport(uri)
+        .httpUrls({ swarmGateways })
+        .map((u) => u.href)
+    expect(urls(`bzz://${REF}`, ['https://bee.example'])).toEqual([
+      `https://bee.example/bzz/${REF}/`,
+    ])
+    expect(urls(`BZZ://${REF}/docs/a.md`, ['https://bee.example/'])).toEqual([
+      `https://bee.example/bzz/${REF}/docs/a.md`,
+    ])
+    // Harmless spellings normalize; a reverse-proxy base path is kept.
+    expect(urls(`bzz://${REF}/`, ['https://Bee.Example:443', 'https://gw.example/bee/'])).toEqual([
+      `https://bee.example/bzz/${REF}/`,
+      `https://gw.example/bee/bzz/${REF}/`,
+    ])
+  })
+
+  it('refuses a Swarm decryption key in ANY mirror form, on write and in every log', async () => {
+    const encrypted = [
+      `bzz://${REF}${KEY}`,
+      `bzz://${REF}${KEY}/file`,
+      `bzz://0x${REF}${KEY}`,
+      `bzz://${REF.toUpperCase()}${KEY}`,
+      `bzz://x.${REF}${KEY}.eth/`,
+      `bzz://${REF}-${KEY}/`,
+      `bzz-raw://${REF}${KEY}`,
+      `swarm://${REF}${KEY}`,
+      // The HTTPS gateway form: the likeliest accident, and not a bzz scheme.
+      `https://api.gateway.ethswarm.org/bzz/${REF}${KEY}/`,
+      `https://gw.example/bytes/${REF}${KEY}`,
+      `https://gw.example/bzz/${REF}%63%64%63%64${KEY.slice(4)}/`,
+    ]
+    for (const uri of encrypted) {
+      expect(containsSwarmKey(uri)).toBe(true)
+      expect(() => validateMirrorUri(uri, 'preflight')).toThrow(/redacted/)
+      expect(summarizeUri(uri)).not.toContain(KEY.slice(0, 16))
     }
-    const key = 'cd'.repeat(32)
-    const encrypted = `bzz://${ref}${key}`
-    expect(() => validateMirrorUri(encrypted, 'preflight')).toThrow(/redacted/)
-    const result = await fetchVerified([encrypted], undefined).catch((error: Error) => error)
+    const result = await fetchVerified(encrypted, undefined, {
+      swarmGateways: ['https://bee.example'],
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+    }).catch((error: Error) => error)
     expect(result).toBeInstanceOf(AllMirrorsFailedError)
-    expect(result).toMatchObject({ attempts: [{ scheme: 'bzz' }] })
-    expect(String(result)).not.toContain(key)
-    expect(JSON.stringify(result)).not.toContain(key)
+    expect(String(result)).not.toContain(KEY.slice(0, 16))
+    expect(JSON.stringify(result)).not.toContain(KEY.slice(0, 16))
+    // A public 64-hex reference and an ordinary long URL are NOT keys.
+    for (const uri of [
+      `bzz://${REF}/`,
+      `https://bee.example/bzz/${REF}/`,
+      `https://x.example/${KEY}${KEY}`,
+    ]) {
+      expect(containsSwarmKey(uri)).toBe(false)
+    }
   })
 
-  it('keeps opaque public bzz paths writable but never puts keys or credentials in a mirror', () => {
-    const ref = 'ab'.repeat(32)
-    expect(() => validateMirrorUri(`bzz://${ref}/readme.md`, 'preflight')).not.toThrow()
-    expect(() => validateMirrorUri('bzz://myname.eth/readme.md', 'preflight')).not.toThrow()
-    for (const uri of [
-      `bzz://${ref}${ref}/file`,
-      `bzz://user:pass@${ref}/`,
-      `bzz://${ref}/?token=private`,
+  it('validates swarmGateways up front, never per mirror, and never echoes the value', async () => {
+    const fetchImpl = vi.fn()
+    for (const bad of [
+      ['https://good.example', 'https://user:secret@bee.example'],
+      ['https://bee.example/?token=secret'],
+      ['https://bee.example/#secret'],
+      ['ftp://bee.example'],
+      ['not a url secret'],
+      'https://bee.example' as unknown as string[],
     ]) {
-      expect(() => validateMirrorUri(uri, 'preflight')).toThrow()
+      const err = await fetchVerified(['data:,ok'], hashContent(enc('ok')), {
+        swarmGateways: bad,
+        fetchImpl,
+      }).catch((e: Error) => e)
+      expect(err).toBeInstanceOf(TypeError)
+      expect(String(err)).not.toContain('secret')
     }
+    expect(fetchImpl).not.toHaveBeenCalled()
   })
 
   it('bzz without a gateway tries other mirrors without contacting a Bee node', async () => {
-    const uri = `bzz://${'ab'.repeat(32)}/`
+    const uri = `bzz://${REF}/`
     const fetchImpl = vi.fn()
-    for (const opts of [
-      {},
-      { swarmGateways: [] },
-      { swarmGateways: ['https://user:secret@bee.example'] },
-    ]) {
+    for (const opts of [{}, { swarmGateways: [] }]) {
       const out = await fetchVerified([uri, 'data:,ok'], hashContent(enc('ok')), {
         ...opts,
         fetchImpl,
       })
       expect(out.verification).toBe('matches-author')
       expect(out.mirrorUsed).toBe('data:,ok')
-      if (!opts.swarmGateways?.length) expect(out.attempts[0]?.reason).toContain('swarmGateways')
-      expect(JSON.stringify(out.attempts)).not.toContain('secret')
+      expect(out.attempts[0]).toMatchObject({ scheme: 'bzz' })
+      expect(out.attempts[0]?.reason).toContain('swarmGateways')
     }
     expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('a local Bee node over http needs allowInsecureHttp and allowPrivateHosts', async () => {
+    const fetchImpl = vi.fn(async () => new Response('ok'))
+    const base = {
+      swarmGateways: ['http://localhost:1633'],
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    }
+    const refused = await fetchVerified([`bzz://${REF}/`], hashContent(enc('ok')), base).catch(
+      (e: Error) => e,
+    )
+    expect(refused).toBeInstanceOf(AllMirrorsFailedError)
+    expect(fetchImpl).not.toHaveBeenCalled()
+    const out = await fetchVerified([`bzz://${REF}/`], hashContent(enc('ok')), {
+      ...base,
+      allowInsecureHttp: true,
+      allowPrivateHosts: true,
+    })
+    expect(out.verification).toBe('matches-author')
+    expect(fetchImpl).toHaveBeenCalledWith(`http://localhost:1633/bzz/${REF}/`, expect.anything())
+  })
+
+  it('refuses a response a custom fetchImpl already redirected, for every scheme', async () => {
+    const followed = new Response('ok')
+    Object.defineProperty(followed, 'redirected', { value: true })
+    const crossed = new Response('ok')
+    Object.defineProperty(crossed, 'url', { value: 'http://10.0.0.5/x' })
+    for (const res of [followed, crossed]) {
+      const err = await fetchVerified(['https://cdn.example.com/a'], hashContent(enc('ok')), {
+        fetchImpl: (async () => res) as unknown as typeof fetch,
+      }).catch((e: Error) => e)
+      expect(err).toBeInstanceOf(AllMirrorsFailedError)
+      expect(String(err)).toContain("redirect: 'manual'")
+    }
+  })
+
+  it('records a bounded, normalized scheme for a mirror that fails to parse', async () => {
+    const long = `${'x'.repeat(5000)}://a`
+    const err = (await fetchVerified([long, 'ar://!'], undefined).catch(
+      (e) => e,
+    )) as AllMirrorsFailedError
+    expect(err.attempts.map((a) => a.scheme)).toEqual(['unknown', 'arweave'])
   })
 
   it('bzz moves to the next configured gateway instead of following redirects', async () => {

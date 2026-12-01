@@ -32,7 +32,7 @@
 import type { Address, Hex } from 'viem'
 import type { EfsDeployment } from '../chain/deployments.js'
 import { EfsError } from '../errors.js'
-import { summarizeUri } from '../mirror/transport.js'
+import { summarizeUri, transportKeyForScheme } from '../mirror/transport.js'
 import { read } from '../reads/context.js'
 import type { ReadPublicClient } from '../reads/context.js'
 import { scanActiveMirrors } from '../reads/mirror-scan.js'
@@ -80,17 +80,6 @@ export interface MirrorRecord {
  * lowercased. `undefined` when the string has no `scheme:` prefix. */
 function schemeOf(uri: string): string | undefined {
   return /^([a-z][a-z0-9+.-]*):/i.exec(uri)?.[1]?.toLowerCase()
-}
-
-/**
- * Map a URI scheme to the deployment-`transports`-map KEY (the same keys the deploy
- * seeds + `chain/deployments.ts` `EfsTransports` documents). The only normalization is
- * the Arweave alias: a `ar://` URI's scheme is `ar`, but the canonical transport key
- * is `arweave` (matching `mirror/transport.ts`'s `resolveArweave`). Every other
- * recognized scheme (`web3`/`ipfs`/`https`/`data`/`magnet`) is its own key.
- */
-function transportKeyForScheme(scheme: string): string {
-  return scheme === 'ar' ? 'arweave' : scheme
 }
 
 /**

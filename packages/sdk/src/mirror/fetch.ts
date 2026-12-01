@@ -29,8 +29,22 @@ import {
   TRANSPORT,
   resolveTransport,
   summarizeUri,
+  transportKeyForScheme,
   uriScheme,
+  validateSwarmGateways,
 } from './transport.js'
+
+/** True when a response URL is present and on another origin than the request
+ * (an unparseable one counts as crossed). Absent or empty means unknown (test
+ * doubles, some fetch polyfills) and is not treated as a redirect. */
+function crossOrigin(responseUrl: string | undefined, requested: URL): boolean {
+  if (typeof responseUrl !== 'string' || responseUrl === '') return false
+  try {
+    return new URL(responseUrl).origin !== requested.origin
+  } catch {
+    return true
+  }
+}
 
 /** Default per-attempt timeout (ms). */
 export const DEFAULT_TIMEOUT_MS = 10_000
@@ -123,6 +137,14 @@ export class AllMirrorsFailedError extends Error {
  * specs/10 §6) — this engine deliberately does not re-implement claim parsing,
  * so the accepted-form rules (f/base16, b/base32, registered codes only,
  * digest-level compare) cannot drift between the read path and the engine. */
+/** The scheme to record for a mirror that failed to PARSE: the same key a
+ * resolved transport would report (`ar` → `arweave`), or `unknown` when absent
+ * or implausibly long (the raw scheme is attacker-authored text). */
+function attemptScheme(uri: string): TransportName {
+  const scheme = uriScheme(uri.trim())
+  return scheme === undefined || scheme.length > 32 ? 'unknown' : transportKeyForScheme(scheme)
+}
+
 function statusFor(bytes: Uint8Array, expectedHash: string | undefined): VerificationStatus {
   return verifyContent(bytes, expectedHash)
 }
@@ -302,6 +324,16 @@ async function fetchOne(
         )
       }
 
+      // A custom `fetchImpl` that ignores `redirect: 'manual'` would follow hops
+      // itself, past every per-hop guard (SSRF, plaintext, the Bee no-redirect
+      // rule). Refuse a response it says was redirected or that came from
+      // another origin; a real fetch with 'manual' never produces either.
+      if (res.redirected || crossOrigin(res.url, current)) {
+        throw new Error(
+          "the fetch implementation followed a redirect; EFS needs redirect: 'manual' so each hop can be checked",
+        )
+      }
+
       if (res.status >= 300 && res.status < 400) {
         // A Bee read only contacts the explicitly configured roots, never a
         // gateway's redirect destination. Let the next configured gateway win.
@@ -380,6 +412,9 @@ export async function fetchVerified(
       `fetchVerified: \`timeoutMs\` must be a positive number ≤ ${MAX_TIMEOUT_MS} (got ${opts.timeoutMs}) — platform timers truncate larger values to ~1 ms, which would abort every attempt immediately. Omit it for the ${DEFAULT_TIMEOUT_MS} ms default.`,
     )
   }
+  // A bad gateway entry is a CONFIGURATION error: fail the call now, not as a
+  // per-mirror attempt that stays invisible whenever another mirror succeeds.
+  validateSwarmGateways(opts.swarmGateways)
   const attempts: AttemptError[] = []
   // A content-hash MISMATCH does not end the search (ADR-0020): a lying gateway
   // or a stale mirror must not hide a later copy that verifies. Keep the FIRST
@@ -418,7 +453,7 @@ export async function fetchVerified(
           : {}),
       })
     } catch (err) {
-      attempts.push({ uri: safeUri, scheme: uriScheme(uri) ?? 'unknown', reason: errMsg(err) })
+      attempts.push({ uri: safeUri, scheme: attemptScheme(uri), reason: errMsg(err) })
       continue
     }
 
@@ -516,7 +551,7 @@ export async function fetchVerified(
         scheme: resolved.scheme,
         reason:
           resolved.scheme === 'bzz'
-            ? 'no Bee gateway configured; pass swarmGateways with a direct HTTPS Bee origin'
+            ? 'no Bee gateway configured; pass swarmGateways with a Bee gateway URL (e.g. https://bee.example)'
             : `transport "${resolved.scheme}" has no HTTP resolution path`,
       })
       continue

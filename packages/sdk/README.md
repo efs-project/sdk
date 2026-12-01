@@ -64,7 +64,7 @@ const json = efs.toJSON(meta) // == JSON.stringify(meta, jsonReplacer)
 >
 > **Coming (throws `NotImplemented` with a workaround today):** `efs.fs.preview` (write cost estimate), `efs.batch` (one-signature multi-write — call `fs.write` per file for now), and `efs.sorts` (until the SORT_INFO schema is frozen and deployed).
 
-**Networks:** Sepolia is the only built-in deployment. A default `fs.write` stores small files on-chain (up to 16 KB automatically; pass `storage: 'onchain'` to go up to about 24 KB) and takes several wallet confirmations per file; larger files need a mirror you host (`mirrors: ['ipfs://…']`).
+**Networks:** Sepolia is the only built-in deployment. A default `fs.write` stores small files on-chain (up to 16 KB automatically; pass `storage: 'onchain'` to go up to about 24 KB) and takes several wallet confirmations per file; larger files need a mirror you host (`mirrors: ['ipfs://…']`). Reads take gateway lists per call: `ipfsGateways`, `arweaveGateways`, and `swarmGateways` for Swarm `bzz://` mirrors (opt-in, no default; see `docs/specs/content-hash.md`).
 
 **Content hashes** are the canonical multihash string `f1220<sha2-256 hex>` (ADR-0016, contracts specs/10). Files written by older tools with a bare `0x…` digest read back with `verification: 'malformed-claim'` — `read` still returns the bytes, while the fail-closed `readText`/`readBytes`/`readJson` throw.
 

@@ -8,7 +8,9 @@
  *     `web3://` we own — it resolves to on-chain (SSTORE2) bytes via a chain client,
  *     handled in `fetch.ts` (the injected `web3Reader`), not here; this layer keeps
  *     the `httpUrls()` NotImplemented seam as the fallback when no reader is wired.
- *     `magnet://` parse-only (no HTTP resolution).
+ *     `magnet://` parse-only (no HTTP resolution). `bzz://` (Swarm) is OPT-IN: a
+ *     public 64-hex reference resolves only through caller-supplied
+ *     `swarmGateways` — there is no default Bee gateway.
  *   - CID is a *locator only* — never a verification input (a raw CIDv1 shares
  *     the canonical sha2-256 digest, specs/10 §4, but dag-pb/chunked CIDs do not).
  *     We always re-verify fetched bytes against the attested `contentHash`.
@@ -59,13 +61,145 @@ export type ResolveOptions = {
   ipfsGateways?: readonly string[]
   /** Arweave gateway origins (e.g. `https://arweave.net`), tried in order. */
   arweaveGateways?: readonly string[]
-  /** Explicit HTTPS Bee origins, without credentials or paths. No public default. */
+  /** Bee gateway URLs (e.g. `https://bee.example`), tried in order. No public
+   * default. An optional base path is kept; credentials, query and fragment are
+   * refused. `http://` (e.g. a local node at `http://localhost:1633`) also needs
+   * `allowInsecureHttp`, and a private host needs `allowPrivateHosts`/`allowHosts`. */
   swarmGateways?: readonly string[]
 }
 
-// Support only a public, unencrypted 32-byte bzz root reference.
-// A longer encrypted Swarm reference can include a decryption key.
-const BZZ_ROOT = /^bzz:\/\/([a-f0-9]{64})\/?$/
+// ── Swarm (`bzz://`) ─────────────────────────────────────────────────────────
+// A 64-hex Swarm reference is a public, unencrypted root. A 128-hex reference
+// is an ENCRYPTED root whose second half is the decryption key: a capability
+// that must never reach a public EFS record, a log line or an error message.
+
+/** Hex digits a Swarm encrypted reference carries (32-byte address + 32-byte key). */
+const SWARM_KEY_HEX_DIGITS = 128
+/** Schemes other tools use for Swarm locators; their authority is a reference. */
+const SWARM_SCHEMES = new Set(['bzz', 'bzz-raw', 'bzzr', 'swarm', 'ethswarm'])
+/** Gateway path segments that carry a reference, on any scheme (`https://gw/bzz/<ref>/`). */
+const SWARM_PATH_SEGMENT = /\/(?:bzz|bzz-raw|bytes|chunks)\/([^/?#]*)/gi
+
+/** Hex digits in `text` after percent-decoding and dropping a `0x` prefix. Counted
+ * in total, not as one run, so `<64hex>-<64hex>` or `x.<128hex>` still count. */
+function swarmHexDigits(text: string): number {
+  let decoded = text
+  try {
+    decoded = decodeURIComponent(text)
+  } catch {
+    // Malformed escapes: count the raw text.
+  }
+  return (decoded.replace(/^0x/i, '').match(/[0-9a-f]/gi) ?? []).length
+}
+
+/**
+ * True when `uri` carries something shaped like a Swarm decryption key: 128 or
+ * more hex digits as the reference of a Swarm-family scheme, or in the segment
+ * after `/bzz/`, `/bzz-raw/`, `/bytes/` or `/chunks/` on ANY scheme (an HTTPS
+ * gateway link is the likeliest way to publish one by accident). Used to refuse
+ * such a mirror on write and to redact it from every error and attempt record.
+ */
+export function containsSwarmKey(uri: string): boolean {
+  const trimmed = uri.trim()
+  const scheme = uriScheme(trimmed)
+  if (scheme !== undefined && SWARM_SCHEMES.has(scheme)) {
+    const authority = trimmed
+      .slice(scheme.length + 1)
+      .replace(/^\/*/, '')
+      .split(/[/?#]/, 1)[0]
+    if (swarmHexDigits(authority ?? '') >= SWARM_KEY_HEX_DIGITS) return true
+  }
+  for (const match of trimmed.matchAll(SWARM_PATH_SEGMENT)) {
+    if (swarmHexDigits(match[1] ?? '') >= SWARM_KEY_HEX_DIGITS) return true
+  }
+  return false
+}
+
+/** A readable Swarm locator: a public root reference and an optional member path. */
+export type BzzLocator = { ref: string; path: string }
+
+/**
+ * Parse the ONE `bzz://` grammar this SDK both reads and writes, so a mirror can
+ * never confirm on-chain in a form the reader then refuses:
+ * `bzz://<64 lowercase hex>` with an optional `/` and member path. The scheme is
+ * case-insensitive; the hex is canonical (lowercase, no `0x`). ENS names, feeds
+ * and encrypted references are not readable here, so they return `undefined`.
+ */
+export function parseBzzLocator(uri: string): BzzLocator | undefined {
+  if (uri.slice(0, 6).toLowerCase() !== 'bzz://') return undefined
+  const match = /^([0-9a-f]{64})(?:\/([^?#\\\s]*))?$/.exec(uri.slice(6))
+  if (!match) return undefined
+  const path = match[2] ?? ''
+  const segments = path.split('/')
+  for (const [i, segment] of segments.entries()) {
+    // An empty segment (`//`) mid-path, or a dot segment (also percent-encoded),
+    // would be normalized away or step outside the root on the gateway.
+    if (segment === '' && i < segments.length - 1) return undefined
+    let decoded: string
+    try {
+      decoded = decodeURIComponent(segment)
+    } catch {
+      return undefined
+    }
+    if (decoded === '.' || decoded === '..') return undefined
+  }
+  return { ref: match[1] as string, path }
+}
+
+/**
+ * Validate one `swarmGateways` entry and return it parsed: an `http(s)` URL with
+ * an optional base path, and no credentials, query or fragment. Plaintext `http:`
+ * is accepted here and refused per request unless `allowInsecureHttp` is set,
+ * like the other gateway lists. The message never echoes the value: a gateway
+ * URL can carry a secret.
+ */
+export function parseSwarmGateway(value: unknown): URL {
+  if (typeof value !== 'string')
+    throw new TypeError('swarmGateways: each entry must be a URL string')
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    throw new TypeError('swarmGateways: an entry is not a valid URL')
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    throw new TypeError('swarmGateways: an entry is not an http(s) URL')
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new TypeError('swarmGateways: an entry contains credentials; use a plain gateway URL')
+  }
+  if (url.search !== '' || url.hash !== '' || /[?#]/.test(value)) {
+    throw new TypeError('swarmGateways: an entry contains a query or fragment')
+  }
+  return url
+}
+
+/** Validate a whole `swarmGateways` option up front (see {@link parseSwarmGateway}). */
+export function validateSwarmGateways(gateways: unknown): void {
+  if (gateways === undefined) return
+  if (!Array.isArray(gateways)) {
+    throw new TypeError('swarmGateways: expected an array of gateway URLs')
+  }
+  for (const gateway of gateways) parseSwarmGateway(gateway)
+}
+
+/**
+ * The SDK transport key for a URI scheme: the one key the `transports` option,
+ * a deployment's `transports` map and the `/transports/<key>` anchor lookup
+ * share. The only alias is `ar` → `arweave`. (`web3`'s anchor SEGMENT is
+ * `onchain`; that mapping lives at the anchor lookup, not here.)
+ */
+export function transportKeyForScheme(scheme: string): string {
+  const lower = scheme.toLowerCase()
+  return lower === 'ar' ? 'arweave' : lower
+}
+
+/** Normalize a caller's `transports` entry, accepting the network names too:
+ * `ar` → `arweave` and `swarm` → `bzz`. */
+export function normalizeTransportName(name: string): string {
+  const key = transportKeyForScheme(name)
+  return key === 'swarm' ? 'bzz' : key
+}
 
 /** A `data:` URI decoded inline — no network fetch is needed. */
 export type InlineData = {
@@ -121,7 +255,11 @@ export function summarizeUri(uri: string): string {
   // Normalizing HERE rather than at the call sites, deliberately: an earlier fix
   // passed `uri.trim()` at one caller and left every other one leaking.
   const trimmed = uri.trim()
-  if (/^bzz:/i.test(trimmed) && !BZZ_ROOT.test(trimmed)) return 'bzz:<unsupported locator redacted>'
+  // A Swarm decryption key is a capability: redact the whole locator, keeping
+  // only a length-capped scheme so the attempt is still attributable.
+  if (containsSwarmKey(trimmed)) {
+    return `${(uriScheme(trimmed) ?? 'unknown').slice(0, 32)}:<locator with a Swarm decryption key redacted>`
+  }
   if (/^data:/i.test(trimmed)) {
     const comma = trimmed.indexOf(',')
     const meta = (comma === -1 ? trimmed : trimmed.slice(0, comma)).slice(0, 80)
@@ -265,31 +403,34 @@ export function resolveTransport(
       return resolveIpfs(uri)
 
     case 'bzz': {
-      const ref = BZZ_ROOT.exec(uri)?.[1]
-      if (!ref) throw new UnsupportedUriError(uri, 'expected an unencrypted 64-hex bzz root')
+      if (containsSwarmKey(uri)) {
+        throw new UnsupportedUriError(
+          uri,
+          'an encrypted Swarm reference embeds a decryption key; only public 64-hex references are read',
+        )
+      }
+      const locator = parseBzzLocator(uri)
+      if (!locator) {
+        throw new UnsupportedUriError(
+          uri,
+          'expected bzz://<64 lowercase hex Swarm reference>[/<member path>] (ENS names and feeds are not resolved)',
+        )
+      }
       return {
         scheme: TRANSPORT.bzz,
         uri,
+        // `/bzz/<ref>/` serves a manifest's index document; `/bzz/<ref>/<path>` a
+        // member. buildGatewayUrl keeps the result inside `/bzz/<ref>` even after
+        // URL normalization. Gateways are validated up front by fetchVerified.
         httpUrls: (opts) =>
-          (opts?.swarmGateways ?? []).map((value) => {
-            // Reject credentials, base paths, queries, fragments and non-HTTPS origins.
-            // Avoid including the rejected config value (possibly a secret) in errors.
-            let base: URL
-            try {
-              base = new URL(value)
-            } catch {
-              throw new TypeError('expected an HTTPS Bee gateway origin')
-            }
-            if (
-              base.protocol !== 'https:' ||
-              (value !== base.origin && value !== `${base.origin}/`)
-            ) {
-              throw new TypeError(
-                'expected an HTTPS Bee gateway origin without credentials or a path',
-              )
-            }
-            return new URL(`/bzz/${ref}/`, base.origin)
-          }),
+          (opts?.swarmGateways ?? []).map((gateway) =>
+            buildGatewayUrl(
+              parseSwarmGateway(gateway).href,
+              `bzz/${locator.ref}`,
+              `/${locator.path}`,
+              uri,
+            ),
+          ),
       }
     }
 
@@ -329,7 +470,10 @@ export function resolveTransport(
       }
 
     default:
-      throw new UnsupportedUriError(uri, `unrecognized scheme "${scheme}"`)
+      throw new UnsupportedUriError(
+        uri,
+        `unrecognized scheme "${scheme.length > 32 ? `${scheme.slice(0, 32)}…` : scheme}"`,
+      )
   }
 }
 

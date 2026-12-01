@@ -709,6 +709,26 @@ describe('read + read(ref)', () => {
     expect(new TextDecoder().decode(bytes)).toBe('# Hello EFS\n')
   })
 
+  it('a malformed swarmGateways value is a typed InvalidArgument at the call, never echoed', async () => {
+    const err = await readBytes(ctxWithMirror(GOOD_HASH), '/docs/readme.md', {
+      lens: LENS,
+      swarmGateways: ['https://user:secret@bee.example'],
+    }).catch((e: unknown) => e)
+    expect(err).toMatchObject({ code: 'InvalidArgument' })
+    expect(String((err as Error).message)).not.toContain('secret')
+  })
+
+  it("transports accepts the network name: ['swarm'] selects bzz mirrors", async () => {
+    const ref = 'ab'.repeat(32)
+    const file = await read(ctxWithMirror(GOOD_HASH, `bzz://${ref}/`), '/docs/readme.md', {
+      lens: LENS,
+      transports: ['swarm'],
+      swarmGateways: ['https://bee.example'],
+      fetchImpl: (async () => new Response('# Hello EFS\n')) as typeof fetch,
+    })
+    expect(file.verification).toBe('matches-author')
+  })
+
   it('surfaces a hash MISMATCH as verification status, not a throw', async () => {
     const wrong = `f1220${'a'.repeat(64)}` // canonical FORM, wrong digest → mismatch
     const file = await read(ctxWithMirror(wrong), '/docs/readme.md', { lens: LENS })

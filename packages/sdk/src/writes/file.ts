@@ -24,7 +24,7 @@ import { indexerAbi } from '../chain/abi/indexer.js'
 import type { EfsDeployment } from '../chain/deployments.js'
 import { hashContent } from '../content/hash.js'
 import { EfsError, WalletRequired } from '../errors.js'
-import { TRANSPORT } from '../mirror/transport.js'
+import { TRANSPORT, transportKeyForScheme } from '../mirror/transport.js'
 import { type CanonicalName, decodeName } from '../names/segment.js'
 import {
   ParentNotFoundError,
@@ -98,9 +98,9 @@ async function transportDefinitionFor(
   opts: WriteOptions | undefined,
   publicClient: FileWriteContext['publicClient'],
 ): Promise<Hex> {
-  // Normalize the `ar://` alias to the canonical `arweave` transport key (matching
-  // mirror/transport.ts's resolveArweave and the standalone mirrors.add path).
-  const key = scheme === 'ar' ? 'arweave' : scheme
+  // The shared scheme → transport-key mapping (`ar` → `arweave`), the same one
+  // the standalone mirrors.add path and the read-side `transports` filter use.
+  const key = transportKeyForScheme(scheme)
   const mapped = opts?.transportDefinition ?? deployment.transports?.[key]
   if (mapped !== undefined) return asTransportUid(mapped, key)
 

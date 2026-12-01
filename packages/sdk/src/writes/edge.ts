@@ -50,6 +50,8 @@ import {
   TRANSPORT,
   UnsupportedUriError,
   cidStructureError,
+  containsSwarmKey,
+  parseBzzLocator,
   resolveTransport,
   summarizeUri,
   uriScheme,
@@ -849,14 +851,26 @@ export function validateMirrorUri(uri: string, verb: string): void {
       { code: 'MissingTransport' },
     )
   }
-  // Preserve the custom-transport write seam for public bzz names and member paths
-  // used by other readers. A MIRROR is public forever, even after revocation:
-  // never attest an encrypted reference (address + key) or credential-bearing URI.
+  // A MIRROR is public forever, even after revocation. An encrypted Swarm
+  // reference embeds its DECRYPTION KEY, so refuse one in ANY form — `bzz://`,
+  // other Swarm schemes, and above all an HTTPS gateway link such as
+  // `https://gateway/bzz/<128 hex>/`, the likeliest way to publish one by
+  // accident. The message never echoes the URI.
+  if (containsSwarmKey(uri)) {
+    throw new EfsError(
+      `${verb}: refusing a mirror that carries an encrypted Swarm reference (locator redacted). Its second half is the decryption key, and a mirror is public permanently. Upload unencrypted for a public mirror, or keep the file off EFS.`,
+      { code: 'InvalidArgument' },
+    )
+  }
+  // `bzz://` is a transport the SDK reads, so it is held to the READER's grammar
+  // (parseBzzLocator): a mirror that confirms must also be readable. One rule
+  // for both sides is what keeps uppercase, `0x`-prefixed, truncated or
+  // `//`-pathed references, and ENS names (mutable, unresolved here), from
+  // minting a permanent record no SDK read can serve.
   if (scheme === 'bzz') {
-    const authority = /^bzz:\/\/([a-z0-9.-]+)(?:\/[^?#\\\s]*)?$/i.exec(uri)?.[1]
-    if (!authority || /^(?:0x)?[a-f0-9]{128}$/i.test(authority)) {
+    if (!uri.startsWith('bzz://') || parseBzzLocator(uri) === undefined) {
       throw new EfsError(
-        `${verb}: refusing a non-public or malformed bzz locator (redacted). Do not publish decryption keys, credentials, queries or fragments in an EFS mirror.`,
+        `${verb}: '${summarizeUri(uri)}' is not a Swarm locator this SDK can read back. Use bzz://<64 lowercase hex reference>/ with an optional member path (no 0x, no ENS name, feed, query or fragment).`,
         { code: 'InvalidArgument' },
       )
     }

@@ -83,21 +83,55 @@ The SDK never emits a bare `'verified'` that an attacker's lens could satisfy.
   `contentType` PROPERTY only. A CID is a *locator*, never a verification input in
   the engine (a raw CIDv1 shares the canonical digest; dag-pb/chunked CIDs do not).
 
-## Reading a v1 Swarm mirror
+## Swarm mirrors (`bzz://`)
 
-A public `bzz://<64 lowercase hex>/` MIRROR names a Swarm root, **not** the SHA-256 of the file. The final slash is optional in the locator; the SDK requests `/bzz/<ref>/` from the Bee gateway. The existing EFS `contentHash` still authenticates the returned file bytes relative to the winning lens. A match says nothing about future availability, replication, or the lifetime of a postage stamp.
+A `bzz://<64 lowercase hex>/` MIRROR names a public Swarm reference, **not** the
+SHA-256 of the file. The EFS `contentHash` still authenticates the bytes, relative to
+the winning lens. A match says nothing about future availability, replication or the
+lifetime of a postage stamp (Swarm storage is rented, not permanent). ADR-0021 records
+the choices below.
+
+**Reading.** Opt in by passing Bee gateway URLs; there is no built-in gateway:
 
 ```ts
 const bytes = await efs.fs.readBytes('/docs/readme.txt', {
   lens: author,
-  swarmGateways: ['https://bee.example.org'], // replace with your direct Bee HTTPS origin
-  transports: ['bzz', 'https'], // optional: prefer Swarm, then fall back to HTTPS
+  swarmGateways: ['https://bee.example'], // a gateway you trust to be up, not to be honest
 })
 ```
 
-There is no built-in Bee gateway. Use canonical HTTPS origins (no credentials, base path, query, or fragment). Without a configured gateway this mirror is skipped; a redirect, a transport failure or bytes that mismatch the claim all advance to the next gateway, then the next mirror (ADR-0020); if no copy verifies, the result is a `mismatch` and `readBytes` throws. With no `transports` option, SDK reads keep the view's scan order (oldest active first within the newest 500 raw mirror slots). This adds no on-chain priority or default gateway.
+- The SDK requests `/bzz/<ref>/` (a manifest root's index document) or
+  `/bzz/<ref>/<member path>` from each gateway in order. The response is verified like
+  any mirror: a gateway that fails, redirects or serves bytes that don't match the claim
+  is skipped and the next gateway, then the next mirror, is tried (ADR-0020). Gateways
+  are third parties that see what you read and from where.
+- Gateway URLs may carry a base path (`https://gw.example/bee`); credentials, a query or
+  a fragment are refused before any request, as `InvalidArgument`. A local node over
+  `http://localhost:1633` needs `allowInsecureHttp` and `allowPrivateHosts`.
+- `transports` restricts **and** orders the mirrors tried: `transports: ['bzz']` (or
+  `['swarm']`) reads ONLY Swarm mirrors. To prefer Swarm without dropping the others,
+  list them too, e.g. `['bzz', 'web3', 'ipfs', 'https']`, or leave it unset.
+- Readable references come from a manifest upload: a single file through
+  `POST /bzz?name=…`, or a collection with an index document. A raw `/bytes` reference
+  or a collection without an index answers 404 at `/bzz/<ref>/` (a failed attempt, never
+  wrong bytes). ENS names and feeds are not resolved.
 
-The reader handles unencrypted roots only, not member paths or ENS/feed-specific lookup. Root syntax alone cannot prove what a remote manifest contains. Other public `bzz://` names and member paths can still be carried as opaque mirror URIs for other clients. Never publish a decryption key, credentials or access token in a mirror. This SDK change neither uploads bytes nor creates a `/transports/bzz` anchor; an existing deployment needs a suitable transport anchor before registering a native mirror.
+**Writing.** The SDK writes only the `bzz://` grammar it reads back: lowercase 64-hex
+reference, optional member path. Uppercase, `0x`, other lengths, ENS names, queries and
+fragments are refused before anything is signed.
+
+**Never publish a decryption key.** A 128-hex Swarm reference is ENCRYPTED: its second
+half is the key, and a mirror is public permanently (revocation hides it from reads,
+not from chain history). The SDK refuses such a mirror in any form, including an HTTPS
+gateway link like `https://gateway/bzz/<128 hex>/`, and redacts it from every error.
+
+**Transport anchor.** A MIRROR's `transportDefinition` is a `/transports/<key>` anchor.
+For `bzz://` the SDK looks up `/transports/bzz`. Sepolia has none yet (December 2026; its
+name is being decided), so `efs.mirrors.add` / `fs.write` with a `bzz://` mirror fails
+with `MissingTransport` there unless you pass that anchor's UID explicitly. Do not pass
+another transport's anchor UID: readers and explorers label the mirror by it. Until the
+anchor exists, record an HTTPS gateway link (`https://<gateway>/bzz/<ref>/`) under
+`/transports/https`; the SDK reads and verifies it like any HTTPS mirror.
 
 ## Dedup / interning lookups
 
