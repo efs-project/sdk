@@ -856,6 +856,14 @@ export function validateMirrorUri(uri: string, verb: string): void {
   // other Swarm schemes, and above all an HTTPS gateway link such as
   // `https://gateway/bzz/<128 hex>/`, the likeliest way to publish one by
   // accident. The message never echoes the URI.
+  // A tab or line break INSIDE the URI is deleted by URL parsers (WHATWG), so the
+  // string stored on-chain would not be the URL every reader fetches. Refuse it.
+  if (/[\t\n\r]/.test(uri)) {
+    throw new EfsError(
+      `${verb}: the mirror URI contains a tab or line break (locator redacted). URL parsers delete them, so the stored string would differ from the URL readers fetch. Remove them; a link copied from a wrapped line often carries one.`,
+      { code: 'InvalidArgument' },
+    )
+  }
   if (containsSwarmKey(uri)) {
     throw new EfsError(
       `${verb}: refusing a mirror that carries an encrypted Swarm reference (locator redacted). Its second half is the decryption key, and a mirror is public permanently. Upload unencrypted for a public mirror, or keep the file off EFS.`,

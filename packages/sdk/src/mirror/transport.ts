@@ -95,19 +95,40 @@ const SWARM_KEY_HEX_DIGITS = 128
 export function containsSwarmKey(uri: string): boolean {
   const trimmed = uri.trim()
   if (/^data:/i.test(trimmed)) return false
-  // Decode each `%XX` on its own: an ASCII byte as itself, any other byte as a mark
-  // that is no hex digit and no separator. On a URI decodeURIComponent accepts this
-  // counts exactly as it would; unlike a whole-URI decode it can't fail, so one
-  // malformed escape no longer drops the scan to raw text, where an escaped
-  // non-ASCII name (every `%XX` is two hex digits) read as a 128-hex "key". Same
-  // rule as the v2 SDK and the contracts locators.json vectors.
-  const decoded = trimmed.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) => {
-    const byte = Number.parseInt(hex, 16)
-    return byte < 0x80 ? String.fromCharCode(byte) : '~'
+  // URL parsers (WHATWG) delete ASCII tab and newline anywhere in a URL, so they must
+  // not split a key here: `…/bzz/<64 hex>\n<64 hex>/` is fetched as `…/<128 hex>/`.
+  const joined = trimmed.replace(/[\t\n\r]/g, '')
+  const forms = [joined]
+  // Also scan the parsed form: host mapping (IDNA) turns full-width digits into hex.
+  try {
+    forms.push(new URL(joined).href)
+  } catch {
+    // Not a parseable URL: the raw form alone.
+  }
+  return forms.some((form) =>
+    decodeEscapeRuns(form)
+      .split(/[/?#&=.@:;,+\s]+/)
+      .some((token) => (token.match(/[0-9a-f]/gi) ?? []).length >= SWARM_KEY_HEX_DIGITS),
+  )
+}
+
+/**
+ * Decode each run of `%XX` escapes as UTF-8. Text (any valid UTF-8, e.g. an escaped
+ * CJK name or escaped whitespace) decodes exactly as decodeURIComponent would, so a
+ * URI it accepts is judged the same. Bytes that are not text (binary, overlong forms)
+ * stay counted as the two hex digits each escape writes, so a key escaped byte by
+ * byte is still caught. Unlike a whole-URI decode this can't fail, so one malformed
+ * escape elsewhere changes nothing.
+ */
+function decodeEscapeRuns(text: string): string {
+  return text.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
+    const bytes = Uint8Array.from(run.slice(1).split('%'), (hex) => Number.parseInt(hex, 16))
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    } catch {
+      return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+    }
   })
-  return decoded
-    .split(/[/?#&=.@:;,+\s]+/)
-    .some((token) => (token.match(/[0-9a-f]/gi) ?? []).length >= SWARM_KEY_HEX_DIGITS)
 }
 
 /** A readable Swarm locator: a public root reference and an optional member path. */
