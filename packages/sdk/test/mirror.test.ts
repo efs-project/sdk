@@ -148,6 +148,62 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
     expect(containsSwarmKey(`https://x.example/sha512/${KEY}${KEY}`)).toBe(true)
   })
 
+  it('catches a key that a URL parser would reassemble or that is escaped as raw bytes', () => {
+    const REF = 'ab'.repeat(32)
+    const KEY = 'cd'.repeat(32)
+    const hexBytes = (hex: string) => hex.replace(/(..)/g, '%$1') // 64 binary bytes, escaped
+    const percentEscape = (s: string) =>
+      [...s].map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`).join('')
+    for (const uri of [
+      // URL parsers delete tab/LF/CR, so these are fetched as …/bzz/<128 hex>/.
+      `https://gw.example/bzz/${REF}\n${KEY}/`,
+      `https://gw.example/bzz/${REF}\t${KEY}/`,
+      `https://gw.example/bzz/${REF}\r\n${KEY}/`,
+      // The key as its 64 raw bytes (not UTF-8 text): each escape is two hex digits.
+      `https://gw.example/bzz/${hexBytes(REF + KEY)}/`,
+      // A non-ASCII character between the halves joins them (it is no separator).
+      `https://gw.example/bzz/${REF}%C3%A9${KEY}/`,
+      // Double encoding (`%2561…`) decodes once to `%61…` text: two hex digits per character.
+      `https://gw.example/bzz/${encodeURIComponent(percentEscape(REF + KEY))}/`,
+    ]) {
+      expect(containsSwarmKey(uri)).toBe(true)
+      expect(summarizeUri(uri)).not.toContain(KEY.slice(0, 16))
+    }
+    // Full-width hex in a host label: IDNA maps it to ASCII hex, so the parsed form
+    // carries the key.
+    const fullWidth = (s: string) =>
+      [...s].map((c) => String.fromCharCode(c.charCodeAt(0) + 0xfee0)).join('')
+    expect(containsSwarmKey(`https://${fullWidth(REF + KEY)}.gw.example/`)).toBe(true)
+    // Escaped Unicode whitespace splits tokens exactly as decodeURIComponent would.
+    expect(containsSwarmKey(`https://gw.example/bzz/${REF}%C2%A0${KEY}/`)).toBe(false)
+  })
+
+  it('refuses a mirror URI with an embedded tab or line break (stored != fetched)', () => {
+    for (const uri of ['https://gw.example/a\nb', 'https://gw.example/a\tb', 'ipfs://bafy\rx']) {
+      expect(() => validateMirrorUri(uri, 'preflight')).toThrow(/tab or line break/)
+    }
+  })
+
+  it('decodes each %XX on its own, so one malformed escape changes nothing', () => {
+    const REF = 'ab'.repeat(32)
+    const KEY = 'cd'.repeat(32)
+    const percentEscape = (s: string) =>
+      [...s].map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`).join('')
+    // A fully escaped key is still caught, with or without a malformed escape nearby.
+    for (const tail of ['', 'a%zz', '%', '%G1']) {
+      expect(containsSwarmKey(`https://gw.example/bzz/${percentEscape(REF + KEY)}/${tail}`)).toBe(
+        true,
+      )
+    }
+    // An escaped non-ASCII name is not hex, even beside a malformed escape. The old
+    // whole-URI decode threw here and scanned the raw `%E6%97…` text, where every
+    // escape is two hex digits, and refused a harmless name as a "key".
+    const cjk = encodeURIComponent('日本語のファイル名'.repeat(6))
+    for (const tail of ['', 'a%zz']) {
+      expect(containsSwarmKey(`https://gw.example/docs/${cjk}${tail}`)).toBe(false)
+    }
+  })
+
   it('validates swarmGateways up front, never per mirror, and never echoes the value', async () => {
     const fetchImpl = vi.fn()
     for (const bad of [
