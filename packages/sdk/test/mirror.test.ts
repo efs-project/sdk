@@ -62,6 +62,10 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
     { uri: `bzz://${REF}//x`, readable: false, why: 'empty segment' },
     { uri: `bzz://${REF}/a/../b`, readable: false, why: 'dot segment' },
     { uri: `bzz://${REF}/%2e%2e/x`, readable: false, why: 'encoded dot segment' },
+    { uri: `bzz://${REF}/a%2F..%2F..%2Fx`, readable: false, why: 'encoded separator' },
+    { uri: `bzz://${REF}/a%5Cb`, readable: false, why: 'encoded backslash' },
+    { uri: `bzz://${REF}/a%00b`, readable: false, why: 'encoded control character' },
+    { uri: `bzz://${REF}/caf%C3%A9.txt`, readable: true, why: 'encoded UTF-8 name' },
     { uri: `bzz://${REF}/?q`, readable: false, why: 'query' },
     { uri: `bzz://${REF}/#k`, readable: false, why: 'fragment' },
     { uri: 'bzz://myname.eth/', readable: false, why: 'ENS name (mutable, unresolved)' },
@@ -113,6 +117,10 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
       `https://api.gateway.ethswarm.org/bzz/${REF}${KEY}/`,
       `https://gw.example/bytes/${REF}${KEY}`,
       `https://gw.example/bzz/${REF}%63%64%63%64${KEY.slice(4)}/`,
+      // Other carriers: a subdomain gateway, a query value, other API paths.
+      `https://${REF}${KEY}.bzz.limo/`,
+      `https://gw.example/read?ref=${REF}${KEY}`,
+      `https://gw.example/feeds/${REF}${KEY}`,
     ]
     for (const uri of encrypted) {
       expect(containsSwarmKey(uri)).toBe(true)
@@ -126,14 +134,18 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
     expect(result).toBeInstanceOf(AllMirrorsFailedError)
     expect(String(result)).not.toContain(KEY.slice(0, 16))
     expect(JSON.stringify(result)).not.toContain(KEY.slice(0, 16))
-    // A public 64-hex reference and an ordinary long URL are NOT keys.
+    // A public 64-hex reference is not a key; neither is inline data: content.
     for (const uri of [
       `bzz://${REF}/`,
       `https://bee.example/bzz/${REF}/`,
-      `https://x.example/${KEY}${KEY}`,
+      `https://x.example/${REF}/${KEY}`,
+      `data:,${REF}${KEY}`,
     ]) {
       expect(containsSwarmKey(uri)).toBe(false)
     }
+    // Deliberately broad (documented): any 128-hex token is refused, even one
+    // that is not a Swarm key, because a published key can never be withdrawn.
+    expect(containsSwarmKey(`https://x.example/sha512/${KEY}${KEY}`)).toBe(true)
   })
 
   it('validates swarmGateways up front, never per mirror, and never echoes the value', async () => {

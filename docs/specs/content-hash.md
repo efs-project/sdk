@@ -123,7 +123,10 @@ fragments are refused before anything is signed.
 **Never publish a decryption key.** A 128-hex Swarm reference is ENCRYPTED: its second
 half is the key, and a mirror is public permanently (revocation hides it from reads,
 not from chain history). The SDK refuses such a mirror in any form, including an HTTPS
-gateway link like `https://gateway/bzz/<128 hex>/`, and redacts it from every error.
+gateway link like `https://gateway/bzz/<128 hex>/`, a subdomain gateway or a query value,
+and redacts it from every error. The rule is deliberately broad: any token of a mirror URI
+with 128 or more hex digits is refused (an unrelated SHA-512 filename too); `data:` is
+exempt. A key re-encoded as a base32 CID is not detected.
 
 **Transport anchor.** A MIRROR's `transportDefinition` is a `/transports/<key>` anchor.
 For `bzz://` the SDK looks up `/transports/bzz`. Sepolia has none yet (December 2026; its

@@ -75,44 +75,35 @@ export type ResolveOptions = {
 
 /** Hex digits a Swarm encrypted reference carries (32-byte address + 32-byte key). */
 const SWARM_KEY_HEX_DIGITS = 128
-/** Schemes other tools use for Swarm locators; their authority is a reference. */
-const SWARM_SCHEMES = new Set(['bzz', 'bzz-raw', 'bzzr', 'swarm', 'ethswarm'])
-/** Gateway path segments that carry a reference, on any scheme (`https://gw/bzz/<ref>/`). */
-const SWARM_PATH_SEGMENT = /\/(?:bzz|bzz-raw|bytes|chunks)\/([^/?#]*)/gi
-
-/** Hex digits in `text` after percent-decoding and dropping a `0x` prefix. Counted
- * in total, not as one run, so `<64hex>-<64hex>` or `x.<128hex>` still count. */
-function swarmHexDigits(text: string): number {
-  let decoded = text
-  try {
-    decoded = decodeURIComponent(text)
-  } catch {
-    // Malformed escapes: count the raw text.
-  }
-  return (decoded.replace(/^0x/i, '').match(/[0-9a-f]/gi) ?? []).length
-}
 
 /**
- * True when `uri` carries something shaped like a Swarm decryption key: 128 or
- * more hex digits as the reference of a Swarm-family scheme, or in the segment
- * after `/bzz/`, `/bzz-raw/`, `/bytes/` or `/chunks/` on ANY scheme (an HTTPS
- * gateway link is the likeliest way to publish one by accident). Used to refuse
- * such a mirror on write and to redact it from every error and attempt record.
+ * True when `uri` may carry a Swarm decryption key: any one token of it (a host
+ * label, path segment, query value, or a Swarm reference) holds 128 or more hex
+ * digits after percent-decoding. Counted per token, not as one run, so
+ * `<64hex>-<64hex>` and `0x<128hex>` count too.
+ *
+ * Deliberately broad. A key leaks through an HTTPS gateway link
+ * (`https://gw/bzz/<128 hex>/`), a subdomain gateway, a query parameter or a
+ * Swarm scheme alike, and a published key can never be withdrawn — so an
+ * unrelated 128-hex token (a SHA-512 filename, say) is refused too. `data:` is
+ * exempt: its payload is the file itself, not a locator. Not detected: a key
+ * re-encoded as a base32 CID.
+ *
+ * Used to refuse such a mirror on write and to redact it from every error and
+ * attempt record.
  */
 export function containsSwarmKey(uri: string): boolean {
   const trimmed = uri.trim()
-  const scheme = uriScheme(trimmed)
-  if (scheme !== undefined && SWARM_SCHEMES.has(scheme)) {
-    const authority = trimmed
-      .slice(scheme.length + 1)
-      .replace(/^\/*/, '')
-      .split(/[/?#]/, 1)[0]
-    if (swarmHexDigits(authority ?? '') >= SWARM_KEY_HEX_DIGITS) return true
+  if (/^data:/i.test(trimmed)) return false
+  let decoded = trimmed
+  try {
+    decoded = decodeURIComponent(trimmed)
+  } catch {
+    // Malformed escapes: scan the raw text.
   }
-  for (const match of trimmed.matchAll(SWARM_PATH_SEGMENT)) {
-    if (swarmHexDigits(match[1] ?? '') >= SWARM_KEY_HEX_DIGITS) return true
-  }
-  return false
+  return decoded
+    .split(/[/?#&=.@:;,+\s]+/)
+    .some((token) => (token.match(/[0-9a-f]/gi) ?? []).length >= SWARM_KEY_HEX_DIGITS)
 }
 
 /** A readable Swarm locator: a public root reference and an optional member path. */
@@ -142,6 +133,11 @@ export function parseBzzLocator(uri: string): BzzLocator | undefined {
       return undefined
     }
     if (decoded === '.' || decoded === '..') return undefined
+    // An ENCODED separator or control character (`%2F`, `%5C`, `%3F`, `%00`)
+    // would let a gateway that decodes it see a different path than the one we
+    // checked stays under the root. Refuse rather than trust the gateway.
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing them is the point
+    if (/[/\\?#\u0000-\u001f\u007f]/.test(decoded)) return undefined
   }
   return { ref: match[1] as string, path }
 }
