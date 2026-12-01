@@ -89,7 +89,7 @@ A `bzz://<64 lowercase hex>/` MIRROR names a public Swarm reference, **not** the
 SHA-256 of the file. The EFS `contentHash` still authenticates the bytes, relative to
 the winning lens. A match says nothing about future availability, replication or the
 lifetime of a postage stamp (Swarm storage is rented, not permanent). ADR-0021 records
-the choices below.
+the choices below; ADR-0022 the key-scan rule.
 
 **Reading.** Opt in by passing Bee gateway URLs; there is no built-in gateway:
 

@@ -66,4 +66,5 @@ Compact, scannable — one screen per ADR. Copy `_template.md`. The next number 
 - [ADR-0018 — Deployment record precedence, view revisions, and the devnet entry](./0018-deployment-record-precedence-view-revisions-devnet.md)
 - [ADR-0019 — The EFS v1 profile boundary](./0019-efs-v1-profile-boundary.md)
 - [ADR-0020 — Fail over past a content-hash mismatch](./0020-fail-over-past-content-hash-mismatch.md)
-- [ADR-0021 — Opt-in Swarm (`bzz://`) reads through caller-chosen gateways](./0021-opt-in-swarm-reads.md)
+- [ADR-0021 — Opt-in Swarm (`bzz://`) reads through caller-chosen gateways](./0021-opt-in-swarm-reads.md) _(superseded in part by ADR-0022)_
+- [ADR-0022 — Scan for Swarm keys in the URL readers actually fetch](./0022-swarm-key-scan-normalization.md)
