@@ -125,7 +125,7 @@ half is the key, and a mirror is public permanently (revocation hides it from re
 not from chain history). The SDK refuses such a mirror in any form, including an HTTPS
 gateway link like `https://gateway/bzz/<128 hex>/`, a subdomain gateway or a query value,
 and redacts it from every error. The rule is deliberately broad: any token of a mirror URI
-with 128 or more hex digits is refused (after deleting tab/LF/CR as URL parsers do, and decoding escapes: UTF-8 text as text, other bytes as hex); a mirror with an embedded tab or line break is refused too (an unrelated SHA-512 filename too); `data:` is
+with 128 or more hex digits is refused, an unrelated SHA-512 filename too (after deleting tab/LF/CR as URL parsers do, and decoding escapes: UTF-8 text as text, other bytes as hex); a mirror with an embedded tab or line break is refused as well; `data:` is
 exempt. A key re-encoded as a base32 CID is not detected.
 
 **Transport anchor.** A MIRROR's `transportDefinition` is a `/transports/<name>` anchor,

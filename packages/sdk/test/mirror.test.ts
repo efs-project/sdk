@@ -152,6 +152,8 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
     const REF = 'ab'.repeat(32)
     const KEY = 'cd'.repeat(32)
     const hexBytes = (hex: string) => hex.replace(/(..)/g, '%$1') // 64 binary bytes, escaped
+    const percentEscape = (s: string) =>
+      [...s].map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`).join('')
     for (const uri of [
       // URL parsers delete tab/LF/CR, so these are fetched as …/bzz/<128 hex>/.
       `https://gw.example/bzz/${REF}\n${KEY}/`,
@@ -161,8 +163,8 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
       `https://gw.example/bzz/${hexBytes(REF + KEY)}/`,
       // A non-ASCII character between the halves joins them (it is no separator).
       `https://gw.example/bzz/${REF}%C3%A9${KEY}/`,
-      // Double encoding leaves `%61…` text: two hex digits per character.
-      `https://gw.example/bzz/${encodeURIComponent(encodeURIComponent(REF + KEY))}/`,
+      // Double encoding (`%2561…`) decodes once to `%61…` text: two hex digits per character.
+      `https://gw.example/bzz/${encodeURIComponent(percentEscape(REF + KEY))}/`,
     ]) {
       expect(containsSwarmKey(uri)).toBe(true)
       expect(summarizeUri(uri)).not.toContain(KEY.slice(0, 16))
