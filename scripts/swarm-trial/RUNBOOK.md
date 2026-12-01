@@ -80,26 +80,63 @@ Swarm, and only the mirror URL goes on-chain.
 
 ## Explorer read-back
 
-The v1 Explorer (efs-project/contracts PR #64, owned by the EFS v1 Dev) is checked
-against the fork holding the trial data. These steps are a DRAFT until #64 merges.
+The v1 Explorer (`packages/nextjs` in efs-project/contracts; Swarm support is contracts
+PR #64, by the EFS v1 Dev) checks every external mirror against the winning author's
+`contentHash` before showing it. This section folds in the Explorer runbook from that PR
+(`docs/SWARM-RUNBOOK.md` @ b549c00). The behaviour is specified in contracts
+`specs/overview.md` ("Fingerprint checks", "Swarm in the v1 Explorer").
 
-With #64, the Explorer checks every external mirror (https, ipfs, ar, and native `bzz://`)
-against the winning author's `contentHash` before showing it:
-- **A mismatch:** refused.
-- **No claim, or an unreadable one:** "Unverified".
-- **Native `bzz://` with no claim:** download-only, behind an explicit unchecked button.
+**Build.** `NEXT_PUBLIC_SWARM_GATEWAY` must be a Bee **API** origin: it must allow a CORS
+GET from the Explorer's origin and serve `GET /bzz/<root>/`. (`https://gateway.ethswarm.org`
+is a landing page, not an API.)
 
-Steps:
-1. Run the Explorer with `NEXT_PUBLIC_SWARM_GATEWAY=<Bee API origin>`.
-   - For the mock Bee (a local `http://` origin), also set
-     `NEXT_PUBLIC_SWARM_GATEWAY_ALLOW_LOCAL_HTTP=1`, which admits localhost only.
-   - The mock Bee sends the CORS headers the browser needs.
-2. Open `/#<chain>/swarm-trial/<file>?lenses=<writer>` for each file.
-3. Expect a "Swarm" (`/bzz/` files) or "HTTPS" (`/https/` file) badge, "Verified", and
-   the preview. The router opens the newest tier-4 mirror, so `/bzz/kite.txt` opens as
-   Swarm.
-4. Wrong bytes: point the gateway at the liar mock Bee. Expect "doesn't match the
-   publisher's fingerprint", with no preview and no save.
+```bash
+cd packages/nextjs
+NEXT_PUBLIC_SWARM_GATEWAY=https://api.gateway.ethswarm.org yarn build
+```
+
+- For the mock Bee (plain http on localhost), also set
+  `NEXT_PUBLIC_SWARM_GATEWAY_ALLOW_LOCAL_HTTP=1`. It admits only
+  `localhost`/`127.0.0.1`/`[::1]`; never set it for a public build. The mock Bee sends
+  the CORS headers.
+- Without the variable, Swarm files show "isn't set up to open Swarm files". Tier (a)
+  HTTPS-gateway files still preview and verify.
+- The Explorer reads `bzz://` **roots** only, not `bzz://<ref>/<path>` (shown as "can't
+  open"). The SDK reads member paths too; this trial uses roots only.
+
+**Against the trial data.** Point the Explorer at the fork (`http://127.0.0.1:8565`,
+chainId 11155111, the live Sepolia addresses) and open
+`/#<chain>/swarm-trial/<tier>/<file>?lenses=<writer>`.
+
+- **Gateway for `/bzz/kite.txt`:** a public one (its reference is real).
+- **Gateway for the EIP files:** the honest mock Bee.
+- **Gateway for the wrong-bytes case:** the liar mock Bee.
+
+| Case | Expected |
+| --- | --- |
+| tier (a), right hash | badges **HTTPS** + **Fingerprint matches**, preview |
+| tier (a), wrong hash | **Not shown**: "doesn't match the fingerprint…" |
+| tier (a), legacy `0x` hash | **HTTPS** + **Not checked**, preview |
+| tier (b), right hash | fetched and checked automatically, **Swarm** + **Fingerprint matches**, preview |
+| tier (b), wrong bytes (the liar gateway) | "Not shown. The copy from <host> doesn't match…", **Try again** |
+| tier (b), no hash | notice + **Download without checking** (saves `application/octet-stream`) |
+| tier (b), unreadable hash | notice, nothing fetched |
+| both mirrors (`/bzz/kite.txt`) | the author's newest of `https`/`bzz` serves (same router tier), so Swarm |
+
+All trial files carry a canonical hash, so only the "right hash" rows and the liar row
+apply to them.
+
+**Explorer writes.**
+1. Go to **+ Add → File → Paste Link** and paste `bzz://<root>/`.
+2. Expect "Detected: Swarm". Without `/transports/swarm`, it says "This network isn't set
+   up for Swarm links yet".
+3. **Fetch Info** fills the size and fingerprint from the gateway copy. Set the content
+   type and press **Create**.
+
+A 128-hex key-shaped link is refused as you type. The Explorer writes nothing unless a
+person presses Create.
+
+**Recorded result:** _pending the v1 Dev's pass against the trial data._
 
 ## Live run (later, only once each step is approved)
 
@@ -142,6 +179,8 @@ creating a permanent Sepolia name, and writing from the curator key.
 
    Without `--create-swarm-anchor`, the script stops if the anchor is missing.
 5. **Verify,** right after the run and again a day and a week later, from a cold machine.
+   Repeat the Explorer read-back above against `/#sep/swarm-trial/...` with the public
+   gateway.
    This writes nothing and needs no key:
 
    ```bash
