@@ -148,6 +148,26 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
     expect(containsSwarmKey(`https://x.example/sha512/${KEY}${KEY}`)).toBe(true)
   })
 
+  it('decodes each %XX on its own, so one malformed escape changes nothing', () => {
+    const REF = 'ab'.repeat(32)
+    const KEY = 'cd'.repeat(32)
+    const percentEscape = (s: string) =>
+      [...s].map((c) => `%${c.charCodeAt(0).toString(16).padStart(2, '0')}`).join('')
+    // A fully escaped key is still caught, with or without a malformed escape nearby.
+    for (const tail of ['', 'a%zz', '%', '%G1']) {
+      expect(containsSwarmKey(`https://gw.example/bzz/${percentEscape(REF + KEY)}/${tail}`)).toBe(
+        true,
+      )
+    }
+    // An escaped non-ASCII name is not hex, even beside a malformed escape. The old
+    // whole-URI decode threw here and scanned the raw `%E6%97…` text, where every
+    // escape is two hex digits, and refused a harmless name as a "key".
+    const cjk = encodeURIComponent('日本語のファイル名'.repeat(6))
+    for (const tail of ['', 'a%zz']) {
+      expect(containsSwarmKey(`https://gw.example/docs/${cjk}${tail}`)).toBe(false)
+    }
+  })
+
   it('validates swarmGateways up front, never per mirror, and never echoes the value', async () => {
     const fetchImpl = vi.fn()
     for (const bad of [

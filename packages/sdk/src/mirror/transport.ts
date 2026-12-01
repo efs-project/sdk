@@ -95,12 +95,16 @@ const SWARM_KEY_HEX_DIGITS = 128
 export function containsSwarmKey(uri: string): boolean {
   const trimmed = uri.trim()
   if (/^data:/i.test(trimmed)) return false
-  let decoded = trimmed
-  try {
-    decoded = decodeURIComponent(trimmed)
-  } catch {
-    // Malformed escapes: scan the raw text.
-  }
+  // Decode each `%XX` on its own: an ASCII byte as itself, any other byte as a mark
+  // that is no hex digit and no separator. On a URI decodeURIComponent accepts this
+  // counts exactly as it would; unlike a whole-URI decode it can't fail, so one
+  // malformed escape no longer drops the scan to raw text, where an escaped
+  // non-ASCII name (every `%XX` is two hex digits) read as a 128-hex "key". Same
+  // rule as the v2 SDK and the contracts locators.json vectors.
+  const decoded = trimmed.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) => {
+    const byte = Number.parseInt(hex, 16)
+    return byte < 0x80 ? String.fromCharCode(byte) : '~'
+  })
   return decoded
     .split(/[/?#&=.@:;,+\s]+/)
     .some((token) => (token.match(/[0-9a-f]/gi) ?? []).length >= SWARM_KEY_HEX_DIGITS)
