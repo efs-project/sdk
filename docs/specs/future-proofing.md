@@ -23,7 +23,7 @@
 - **Verify before trust, always** — hash full fetched bytes against `contentHash`, reject on mismatch. This is the whole security model and sidesteps CID≠sha256.
 - **Multi-gateway, multi-mirror fallback** with per-attempt timeouts — **public IPFS gateways are being deprecated (2025)**; assume any single gateway is rate-limited, dead, or hostile.
 - **Durability = pair a fast mirror** (IPFS pin via Storacha/Pinata/Filebase, or Filecoin-warm) **with a permanent one** (**Arweave** `ar://`). Surface a "durability = count of reachable, hash-verified mirrors" signal. Document that a hash alone is *not* a durability promise.
-- **Transports:** `ipfs://`/`ar://`/`https://` ADOPT; `web3://` we own (standards.md); `walrus://`/EthStorage WATCH (seam-only); Swarm/Greenfield AVOID.
+- **Transports:** `ipfs://`/`ar://`/`https://` ADOPT; `web3://` we own (standards.md); `walrus://`/EthStorage WATCH (seam-only); Greenfield AVOID. The original research advised avoiding Swarm. The narrow v1 exception is **opt-in reading of public Swarm roots** via an explicitly configured Bee gateway; no default network dependency or upload service.
 - **Content-type is adversarial** — `nosniff`, derive type ourselves, sandbox HTML/SVG; size limits + streaming hash; a range/partial read **cannot** be verified against a whole-file hash.
 
 ## 3. Indexing & read-scaling — index-first (see constraint #1)

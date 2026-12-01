@@ -40,6 +40,12 @@ import {
   type Mirror,
   fetchVerified,
 } from '../mirror/fetch.js'
+import {
+  normalizeTransportName,
+  transportKeyForScheme,
+  uriScheme,
+  validateSwarmGateways,
+} from '../mirror/transport.js'
 import { type Web3ReadClient, readWeb3Bytes } from '../mirror/web3.js'
 import type {
   DataRef,
@@ -116,6 +122,18 @@ export async function fetchRef(
     )
   }
 
+  // Same boundary rule for the gateway list: a malformed entry is a caller bug,
+  // reported as one typed error now — not a per-mirror attempt that stays hidden
+  // whenever another mirror succeeds. The message never echoes the value.
+  try {
+    validateSwarmGateways(opts?.swarmGateways)
+  } catch (err) {
+    throw new EfsError(`EFS read: ${(err as Error).message}`, {
+      code: 'InvalidArgument',
+      cause: err,
+    })
+  }
+
   const resolvedBy = ref.resolvedBy
   const verify = opts?.verify !== false
 
@@ -131,11 +149,11 @@ export async function fetchRef(
     // not just an allowlist (r3741656072). Filter to the allowed schemes, then
     // reorder by the caller's position (STABLE within a scheme, so the on-chain
     // priority still breaks ties between same-scheme mirrors). The engine takes
-    // the first mirror that yields bytes, so without this the caller's stated
+    // the first mirror that yields verified bytes, so without this the caller's stated
     // preference had no effect at all.
     const rank = new Map<string, number>()
     opts.transports.forEach((t, i) => {
-      const key = t.toLowerCase()
+      const key = normalizeTransportName(t) // `ar`/`arweave`, `swarm`/`bzz` alike
       if (!rank.has(key)) rank.set(key, i) // first mention wins on duplicates
     })
     uris = uris
@@ -177,6 +195,7 @@ export async function fetchRef(
   const engineOpts: FetchVerifiedOptions = {
     ...(opts?.ipfsGateways !== undefined ? { ipfsGateways: opts.ipfsGateways } : {}),
     ...(opts?.arweaveGateways !== undefined ? { arweaveGateways: opts.arweaveGateways } : {}),
+    ...(opts?.swarmGateways !== undefined ? { swarmGateways: opts.swarmGateways } : {}),
     ...(opts?.allowPrivateHosts !== undefined ? { allowPrivateHosts: opts.allowPrivateHosts } : {}),
     ...(opts?.allowHosts !== undefined ? { allowlist: opts.allowHosts } : {}),
     ...(opts?.allowInsecureHttp !== undefined ? { allowInsecureHttp: opts.allowInsecureHttp } : {}),
@@ -437,7 +456,5 @@ export async function readJson<T = unknown>(
 /** SDK transport name for a mirror URI scheme (`web3://` → `web3`, `ar://` →
  * `arweave`), used to honor `FetchOptions.transports`. */
 function schemeName(uri: string): string {
-  const raw = /^([a-z][a-z0-9+.-]*):/i.exec(uri)?.[1]?.toLowerCase() ?? ''
-  if (raw === 'ar') return 'arweave'
-  return raw
+  return transportKeyForScheme(uriScheme(uri) ?? '')
 }

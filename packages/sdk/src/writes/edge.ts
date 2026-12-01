@@ -50,6 +50,8 @@ import {
   TRANSPORT,
   UnsupportedUriError,
   cidStructureError,
+  containsSwarmKey,
+  parseBzzLocator,
   resolveTransport,
   summarizeUri,
   uriScheme,
@@ -848,6 +850,39 @@ export function validateMirrorUri(uri: string, verb: string): void {
       `${verb}: the mirror URI has no 'scheme:' prefix, so no transport can resolve it ("${summarizeUri(uri)}"). Use a scheme-qualified URI (e.g. 'ipfs://…', 'ar://…', 'web3://…'); a custom scheme is fine (ADR-0056), but an explicit transportDefinition does NOT substitute for one — the reader parses the scheme off the URI itself, so the mirror would confirm and never be readable.`,
       { code: 'MissingTransport' },
     )
+  }
+  // A MIRROR is public forever, even after revocation. An encrypted Swarm
+  // reference embeds its DECRYPTION KEY, so refuse one in ANY form — `bzz://`,
+  // other Swarm schemes, and above all an HTTPS gateway link such as
+  // `https://gateway/bzz/<128 hex>/`, the likeliest way to publish one by
+  // accident. The message never echoes the URI.
+  // A tab or line break INSIDE the URI is deleted by URL parsers (WHATWG), so the
+  // string stored on-chain would not be the URL every reader fetches. Refuse it.
+  if (/[\t\n\r]/.test(uri)) {
+    throw new EfsError(
+      `${verb}: the mirror URI contains a tab or line break (locator redacted). URL parsers delete them, so the stored string would differ from the URL readers fetch. Remove them; a link copied from a wrapped line often carries one.`,
+      { code: 'InvalidArgument' },
+    )
+  }
+  if (containsSwarmKey(uri)) {
+    throw new EfsError(
+      `${verb}: refusing a mirror that carries an encrypted Swarm reference (locator redacted). Its second half is the decryption key, and a mirror is public permanently. Upload unencrypted for a public mirror, or keep the file off EFS.`,
+      { code: 'InvalidArgument' },
+    )
+  }
+  // `bzz://` is a transport the SDK reads, so it is held to the READER's grammar
+  // (parseBzzLocator): a mirror that confirms must also be readable. One rule
+  // for both sides is what keeps uppercase, `0x`-prefixed, truncated or
+  // `//`-pathed references, and ENS names (mutable, unresolved here), from
+  // minting a permanent record no SDK read can serve.
+  if (scheme === 'bzz') {
+    if (!uri.startsWith('bzz://') || parseBzzLocator(uri) === undefined) {
+      throw new EfsError(
+        `${verb}: '${summarizeUri(uri)}' is not a Swarm locator this SDK can read back. Use bzz://<64 lowercase hex reference>/ with an optional member path (no 0x, no ENS name, feed, query or fragment).`,
+        { code: 'InvalidArgument' },
+      )
+    }
+    return
   }
   // `ar` is the arweave alias and `http` is resolveTransport's OPT-IN insecure
   // variant (r3741983482) — neither is a TRANSPORT key, but both are schemes the

@@ -650,7 +650,7 @@ describe('read + read(ref)', () => {
   const GOOD_HASH = hashContent(BYTES) // canonical f1220… multihash (specs/10)
   const dataUri = `data:text/markdown;base64,${Buffer.from(BYTES).toString('base64')}`
 
-  function ctxWithMirror(propHash: string) {
+  function ctxWithMirror(propHash: string, uri = dataUri) {
     const hashAnchor = uid(0x4a54)
     const hashProp = uid(0x4a51)
     return makeCtx({
@@ -660,7 +660,7 @@ describe('read + read(ref)', () => {
       keyAnchors: { [`${DATA_UID}|contentHash`]: hashAnchor },
       pinTargets: { [`${hashAnchor}|${LENS.toLowerCase()}`]: hashProp },
       attestations: { [hashProp]: propertyData(propHash) },
-      mirrors: [{ uri: dataUri, attester: LENS }],
+      mirrors: [{ uri, attester: LENS }],
     })
   }
 
@@ -669,6 +669,64 @@ describe('read + read(ref)', () => {
     expect(file.text()).toBe('# Hello EFS\n') // pure decode
     expect(file.verification).toBe('matches-author')
     expect(file.hashAuthor).toBe(LENS)
+  })
+
+  it('bzz uses the configured Bee origin but verifies against the winning lens, not the locator', async () => {
+    const ref = 'ab'.repeat(32)
+    const uri = `bzz://${ref}/`
+    const opts = {
+      lens: LENS,
+      transports: ['bzz'],
+      swarmGateways: ['https://bee.example'],
+      fetchImpl: (async (url: string) => {
+        if (url !== `https://bee.example/bzz/${ref}/`) throw new Error('unexpected Bee URL')
+        return new Response('# Hello EFS\n')
+      }) as typeof fetch,
+    }
+    expect((await read(ctxWithMirror(GOOD_HASH, uri), '/docs/readme.md', opts)).verification).toBe(
+      'matches-author',
+    )
+    await expect(
+      readBytes(ctxWithMirror(`f1220${ref}`, uri), '/docs/readme.md', opts),
+    ).rejects.toBeInstanceOf(ContentHashMismatch)
+  })
+
+  it('strict readBytes succeeds from a later gateway after an earlier one served wrong bytes', async () => {
+    const ref = 'ab'.repeat(32)
+    const opts = {
+      lens: LENS,
+      swarmGateways: ['https://liar.example', 'https://honest.example'],
+      fetchImpl: (async (url: string) =>
+        new Response(
+          url.startsWith('https://liar.example/') ? 'tampered' : '# Hello EFS\n',
+        )) as typeof fetch,
+    }
+    const bytes = await readBytes(
+      ctxWithMirror(GOOD_HASH, `bzz://${ref}/`),
+      '/docs/readme.md',
+      opts,
+    )
+    expect(new TextDecoder().decode(bytes)).toBe('# Hello EFS\n')
+  })
+
+  it('a malformed swarmGateways value is a typed InvalidArgument at the call, never echoed', async () => {
+    const err = await readBytes(ctxWithMirror(GOOD_HASH), '/docs/readme.md', {
+      lens: LENS,
+      swarmGateways: ['https://user:secret@bee.example'],
+    }).catch((e: unknown) => e)
+    expect(err).toMatchObject({ code: 'InvalidArgument' })
+    expect(String((err as Error).message)).not.toContain('secret')
+  })
+
+  it("transports accepts the network name: ['swarm'] selects bzz mirrors", async () => {
+    const ref = 'ab'.repeat(32)
+    const file = await read(ctxWithMirror(GOOD_HASH, `bzz://${ref}/`), '/docs/readme.md', {
+      lens: LENS,
+      transports: ['swarm'],
+      swarmGateways: ['https://bee.example'],
+      fetchImpl: (async () => new Response('# Hello EFS\n')) as typeof fetch,
+    })
+    expect(file.verification).toBe('matches-author')
   })
 
   it('surfaces a hash MISMATCH as verification status, not a throw', async () => {

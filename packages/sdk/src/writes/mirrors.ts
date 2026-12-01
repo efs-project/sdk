@@ -32,7 +32,7 @@
 import type { Address, Hex } from 'viem'
 import type { EfsDeployment } from '../chain/deployments.js'
 import { EfsError } from '../errors.js'
-import { summarizeUri } from '../mirror/transport.js'
+import { summarizeUri, transportAnchorSegment, transportKeyForScheme } from '../mirror/transport.js'
 import { read } from '../reads/context.js'
 import type { ReadPublicClient } from '../reads/context.js'
 import { scanActiveMirrors } from '../reads/mirror-scan.js'
@@ -80,17 +80,6 @@ export interface MirrorRecord {
  * lowercased. `undefined` when the string has no `scheme:` prefix. */
 function schemeOf(uri: string): string | undefined {
   return /^([a-z][a-z0-9+.-]*):/i.exec(uri)?.[1]?.toLowerCase()
-}
-
-/**
- * Map a URI scheme to the deployment-`transports`-map KEY (the same keys the deploy
- * seeds + `chain/deployments.ts` `EfsTransports` documents). The only normalization is
- * the Arweave alias: a `ar://` URI's scheme is `ar`, but the canonical transport key
- * is `arweave` (matching `mirror/transport.ts`'s `resolveArweave`). Every other
- * recognized scheme (`web3`/`ipfs`/`https`/`data`/`magnet`) is its own key.
- */
-function transportKeyForScheme(scheme: string): string {
-  return scheme === 'ar' ? 'arweave' : scheme
 }
 
 /**
@@ -144,7 +133,7 @@ export async function resolveMirrorTransport(
   // is not always the map key: web3:// bytes live under the anchor named `onchain` (key
   // `web3`). A missing anchor throws `ParentNotFoundError` from the path walk — re-thrown
   // as the typed MissingTransport so the caller gets one stable code.
-  const segment = key === 'web3' ? 'onchain' : key
+  const segment = transportAnchorSegment(key)
   try {
     return await resolvePathToAnchor(
       publicClient,
@@ -153,7 +142,7 @@ export async function resolveMirrorTransport(
     )
   } catch (cause) {
     throw new EfsError(
-      `efs.mirrors.add: no transport definition for scheme '${scheme}'. Pass an explicit \`transport\` (the on-chain /transports/${key} anchor UID), or use a deployment whose \`transports\` map records it (the deploy seeds these).`,
+      `efs.mirrors.add: no transport definition for scheme '${scheme}'. Pass an explicit \`transport\` (the on-chain /transports/${segment} anchor UID), or use a deployment whose \`transports\` map records it (the deploy seeds these).`,
       { code: 'MissingTransport', cause },
     )
   }

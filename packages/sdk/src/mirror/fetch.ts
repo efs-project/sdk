@@ -29,7 +29,22 @@ import {
   TRANSPORT,
   resolveTransport,
   summarizeUri,
+  transportKeyForScheme,
+  uriScheme,
+  validateSwarmGateways,
 } from './transport.js'
+
+/** True when a response URL is present and on another origin than the request
+ * (an unparseable one counts as crossed). Absent or empty means unknown (test
+ * doubles, some fetch polyfills) and is not treated as a redirect. */
+function crossOrigin(responseUrl: string | undefined, requested: URL): boolean {
+  if (typeof responseUrl !== 'string' || responseUrl === '') return false
+  try {
+    return new URL(responseUrl).origin !== requested.origin
+  } catch {
+    return true
+  }
+}
 
 /** Default per-attempt timeout (ms). */
 export const DEFAULT_TIMEOUT_MS = 10_000
@@ -122,6 +137,14 @@ export class AllMirrorsFailedError extends Error {
  * specs/10 §6) — this engine deliberately does not re-implement claim parsing,
  * so the accepted-form rules (f/base16, b/base32, registered codes only,
  * digest-level compare) cannot drift between the read path and the engine. */
+/** The scheme to record for a mirror that failed to PARSE: the same key a
+ * resolved transport would report (`ar` → `arweave`), or `unknown` when absent
+ * or implausibly long (the raw scheme is attacker-authored text). */
+function attemptScheme(uri: string): TransportName {
+  const scheme = uriScheme(uri.trim())
+  return scheme === undefined || scheme.length > 32 ? 'unknown' : transportKeyForScheme(scheme)
+}
+
 function statusFor(bytes: Uint8Array, expectedHash: string | undefined): VerificationStatus {
   return verifyContent(bytes, expectedHash)
 }
@@ -261,6 +284,7 @@ async function finishResponse(
 async function fetchOne(
   url: URL,
   opts: FetchVerifiedOptions,
+  scheme: TransportName,
 ): Promise<{ bytes: Uint8Array; contentType?: string; finalUrl: string }> {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES
@@ -300,7 +324,20 @@ async function fetchOne(
         )
       }
 
+      // A custom `fetchImpl` that ignores `redirect: 'manual'` would follow hops
+      // itself, past every per-hop guard (SSRF, plaintext, the Bee no-redirect
+      // rule). Refuse a response it says was redirected or that came from
+      // another origin; a real fetch with 'manual' never produces either.
+      if (res.redirected || crossOrigin(res.url, current)) {
+        throw new Error(
+          "the fetch implementation followed a redirect; EFS needs redirect: 'manual' so each hop can be checked",
+        )
+      }
+
       if (res.status >= 300 && res.status < 400) {
+        // A Bee read only contacts the explicitly configured roots, never a
+        // gateway's redirect destination. Let the next configured gateway win.
+        if (scheme === 'bzz') throw new Error('Bee gateway redirected; expected a direct response')
         if (hop >= MAX_REDIRECTS) throw new Error(`too many redirects (> ${MAX_REDIRECTS})`)
         const location = res.headers.get('location')
         if (!location) throw new Error(`HTTP ${res.status} redirect with no Location`)
@@ -375,7 +412,26 @@ export async function fetchVerified(
       `fetchVerified: \`timeoutMs\` must be a positive number ≤ ${MAX_TIMEOUT_MS} (got ${opts.timeoutMs}) — platform timers truncate larger values to ~1 ms, which would abort every attempt immediately. Omit it for the ${DEFAULT_TIMEOUT_MS} ms default.`,
     )
   }
+  // A bad gateway entry is a CONFIGURATION error: fail the call now, not as a
+  // per-mirror attempt that stays invisible whenever another mirror succeeds.
+  validateSwarmGateways(opts.swarmGateways)
   const attempts: AttemptError[] = []
+  // A content-hash MISMATCH does not end the search (ADR-0020): a lying gateway
+  // or a stale mirror must not hide a later copy that verifies. Keep the FIRST
+  // mismatching result so a caller still gets those bytes, with status
+  // `mismatch`, when no source verifies. Other statuses (`malformed-claim`,
+  // `no-claim`) are properties of the claim, not of the bytes, so no other
+  // source can do better: those return at once.
+  let firstMismatch: FetchVerifiedResult | undefined
+  const settle = (
+    result: FetchVerifiedResult,
+    attempt: Omit<AttemptError, 'reason'>,
+  ): FetchVerifiedResult | undefined => {
+    if (result.verification !== 'mismatch') return result
+    attempts.push({ ...attempt, reason: 'content-hash mismatch: bytes do not match the claim' })
+    firstMismatch ??= result
+    return undefined
+  }
 
   for (const mirror of mirrors) {
     const uri = mirrorUri(mirror)
@@ -397,7 +453,7 @@ export async function fetchVerified(
           : {}),
       })
     } catch (err) {
-      attempts.push({ uri: safeUri, scheme: 'https', reason: errMsg(err) })
+      attempts.push({ uri: safeUri, scheme: attemptScheme(uri), reason: errMsg(err) })
       continue
     }
 
@@ -416,15 +472,20 @@ export async function fetchVerified(
         continue
       }
       const verification = statusFor(bytes, expectedHash)
-      return {
-        bytes,
-        verification,
-        ...(resolved.inline.contentType !== undefined
-          ? { contentType: resolved.inline.contentType }
-          : {}),
-        mirrorUsed: uri,
-        attempts,
-      }
+      const settled = settle(
+        {
+          bytes,
+          verification,
+          ...(resolved.inline.contentType !== undefined
+            ? { contentType: resolved.inline.contentType }
+            : {}),
+          mirrorUsed: uri,
+          attempts,
+        },
+        { uri: safeUri, scheme: resolved.scheme },
+      )
+      if (settled) return settled
+      continue
     }
 
     // web3:// — read the on-chain (SSTORE2) bytes via the injected reader, when one
@@ -461,7 +522,12 @@ export async function fetchVerified(
           continue
         }
         const verification = statusFor(bytes, expectedHash)
-        return { bytes, verification, mirrorUsed: uri, attempts }
+        const settled = settle(
+          { bytes, verification, mirrorUsed: uri, attempts },
+          { uri: safeUri, scheme: resolved.scheme },
+        )
+        if (settled) return settled
+        continue
       } catch (err) {
         attempts.push({ uri: safeUri, scheme: resolved.scheme, reason: errMsg(err) })
         continue
@@ -483,7 +549,10 @@ export async function fetchVerified(
       attempts.push({
         uri: safeUri,
         scheme: resolved.scheme,
-        reason: `transport "${resolved.scheme}" has no HTTP resolution path`,
+        reason:
+          resolved.scheme === 'bzz'
+            ? 'no Bee gateway configured; pass swarmGateways with a Bee gateway URL (e.g. https://bee.example)'
+            : `transport "${resolved.scheme}" has no HTTP resolution path`,
       })
       continue
     }
@@ -522,16 +591,21 @@ export async function fetchVerified(
       opts.signal?.throwIfAborted()
 
       try {
-        const { bytes, contentType, finalUrl } = await fetchOne(url, opts)
+        const { bytes, contentType, finalUrl } = await fetchOne(url, opts, resolved.scheme)
         const verification = statusFor(bytes, expectedHash)
-        return {
-          bytes,
-          verification,
-          ...(contentType !== undefined ? { contentType } : {}),
-          mirrorUsed: uri,
-          urlUsed: finalUrl,
-          attempts,
-        }
+        const settled = settle(
+          {
+            bytes,
+            verification,
+            ...(contentType !== undefined ? { contentType } : {}),
+            mirrorUsed: uri,
+            urlUsed: finalUrl,
+            attempts,
+          },
+          { uri: safeUri, url: summarizeUri(url.href), scheme: resolved.scheme },
+        )
+        if (settled) return settled
+        // Mismatch: try the next gateway / mirror (the attempt is already logged).
       } catch (err) {
         attempts.push({
           uri: safeUri,
@@ -548,6 +622,9 @@ export async function fetchVerified(
   // failure was logged and the loop advanced), the cancellation wins over the
   // mirror-outage framing.
   opts.signal?.throwIfAborted()
+  // Nothing verified, but something answered: return the first mismatching bytes
+  // (status `mismatch`) so forensic callers can inspect them; strict reads throw.
+  if (firstMismatch) return firstMismatch
   throw new AllMirrorsFailedError(attempts)
 }
 
