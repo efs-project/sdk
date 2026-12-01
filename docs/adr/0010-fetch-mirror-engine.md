@@ -1,6 +1,6 @@
 # ADR-0010: Off-chain fetch/verify/mirror engine
 
-**Status:** Accepted
+**Status:** Accepted (superseded in part by ADR-0020 — a content-hash mismatch no longer ends the mirror search; the rest stands)
 **Date:** 2026-06-11
 **Related:** ADR-0006 (bare-SHA-256 contentHash), ADR-0007 (error model); `docs/specs/future-proofing.md` §2 (mirror doctrine), `docs/specs/standards.md` (transports)
 

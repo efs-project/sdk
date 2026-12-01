@@ -70,9 +70,72 @@ The SDK never emits a bare `'verified'` that an attacker's lens could satisfy.
   documented `mismatch`; conversely a caller needing a tighter allocation bound
   must set `maxBytes` — the claim cannot provide it, so a `size: 1` claim still
   buffers up to the ceiling before reporting `mismatch`.)
+- **A mismatch does not end the search (ADR-0020):** the engine logs it in
+  `attempts` and tries the remaining gateways and mirrors; the first copy that
+  verifies wins. Only when none verifies does it return the first mismatching
+  bytes, and then always with status `mismatch` — never as the file: the strict
+  sugar (`readBytes`/`readText`/`readJson`) throws `ContentHashMismatch`, and a
+  caller of the forensic `read` must not present those bytes as the file.
+  `malformed-claim` and `no-claim` return at once (no other source can verify
+  against them). The declared-`size` check stays post-fetch: hash-matching bytes
+  are unique, so a size disagreement is a claim defect no other mirror can fix.
 - **No transport trust:** ignore the HTTP `Content-Type`; use the lens-resolved
   `contentType` PROPERTY only. A CID is a *locator*, never a verification input in
   the engine (a raw CIDv1 shares the canonical digest; dag-pb/chunked CIDs do not).
+
+## Swarm mirrors (`bzz://`)
+
+A `bzz://<64 lowercase hex>/` MIRROR names a public Swarm reference, **not** the
+SHA-256 of the file. The EFS `contentHash` still authenticates the bytes, relative to
+the winning lens. A match says nothing about future availability, replication or the
+lifetime of a postage stamp (Swarm storage is rented, not permanent). ADR-0021 records
+the choices below.
+
+**Reading.** Opt in by passing Bee gateway URLs; there is no built-in gateway:
+
+```ts
+const bytes = await efs.fs.readBytes('/docs/readme.txt', {
+  lens: author,
+  swarmGateways: ['https://bee.example'], // a gateway you trust to be up, not to be honest
+})
+```
+
+- The SDK requests `/bzz/<ref>/` (a manifest root's index document) or
+  `/bzz/<ref>/<member path>` from each gateway in order. The response is verified like
+  any mirror: a gateway that fails, redirects or serves bytes that don't match the claim
+  is skipped and the next gateway, then the next mirror, is tried (ADR-0020). Gateways
+  are third parties that see what you read and from where.
+- Gateway URLs may carry a base path (`https://gw.example/bee`); credentials, a query or
+  a fragment are refused before any request, as `InvalidArgument`. A local node over
+  `http://localhost:1633` needs `allowInsecureHttp` and `allowPrivateHosts`.
+- `transports` restricts **and** orders the mirrors tried: `transports: ['bzz']` (or
+  `['swarm']`) reads ONLY Swarm mirrors. To prefer Swarm without dropping the others,
+  list them too, e.g. `['bzz', 'web3', 'ipfs', 'https']`, or leave it unset.
+- Readable references come from a manifest upload: a single file through
+  `POST /bzz?name=…`, or a collection with an index document. A raw `/bytes` reference
+  or a collection without an index answers 404 at `/bzz/<ref>/` (a failed attempt, never
+  wrong bytes). ENS names and feeds are not resolved.
+
+**Writing.** The SDK writes only the `bzz://` grammar it reads back: lowercase 64-hex
+reference, optional member path. Uppercase, `0x`, other lengths, ENS names, queries and
+fragments are refused before anything is signed.
+
+**Never publish a decryption key.** A 128-hex Swarm reference is ENCRYPTED: its second
+half is the key, and a mirror is public permanently (revocation hides it from reads,
+not from chain history). The SDK refuses such a mirror in any form, including an HTTPS
+gateway link like `https://gateway/bzz/<128 hex>/`, a subdomain gateway or a query value,
+and redacts it from every error. The rule is deliberately broad: any token of a mirror URI
+with 128 or more hex digits is refused (an unrelated SHA-512 filename too); `data:` is
+exempt. A key re-encoded as a base32 CID is not detected.
+
+**Transport anchor.** A MIRROR's `transportDefinition` is a `/transports/<name>` anchor,
+named after the network: for `bzz://` the SDK looks up **`/transports/swarm`** (as
+`web3://` uses `onchain`). Sepolia has none yet (December 2026), so `efs.mirrors.add` /
+`fs.write` with a `bzz://` mirror fails with `MissingTransport` there unless you pass that
+anchor's UID explicitly. Do not pass
+another transport's anchor UID: readers and explorers label the mirror by it. Until the
+anchor exists, record an HTTPS gateway link (`https://<gateway>/bzz/<ref>/`) under
+`/transports/https`; the SDK reads and verifies it like any HTTPS mirror.
 
 ## Dedup / interning lookups
 

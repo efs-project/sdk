@@ -24,7 +24,7 @@ import { indexerAbi } from '../chain/abi/indexer.js'
 import type { EfsDeployment } from '../chain/deployments.js'
 import { hashContent } from '../content/hash.js'
 import { EfsError, WalletRequired } from '../errors.js'
-import { TRANSPORT } from '../mirror/transport.js'
+import { TRANSPORT, transportAnchorSegment, transportKeyForScheme } from '../mirror/transport.js'
 import { type CanonicalName, decodeName } from '../names/segment.js'
 import {
   ParentNotFoundError,
@@ -98,9 +98,9 @@ async function transportDefinitionFor(
   opts: WriteOptions | undefined,
   publicClient: FileWriteContext['publicClient'],
 ): Promise<Hex> {
-  // Normalize the `ar://` alias to the canonical `arweave` transport key (matching
-  // mirror/transport.ts's resolveArweave and the standalone mirrors.add path).
-  const key = scheme === 'ar' ? 'arweave' : scheme
+  // The shared scheme → transport-key mapping (`ar` → `arweave`), the same one
+  // the standalone mirrors.add path and the read-side `transports` filter use.
+  const key = transportKeyForScheme(scheme)
   const mapped = opts?.transportDefinition ?? deployment.transports?.[key]
   if (mapped !== undefined) return asTransportUid(mapped, key)
 
@@ -121,7 +121,7 @@ async function transportDefinitionFor(
   // `onchain` (the `transports` map key is `web3`, but the bootstrap anchor is `onchain` —
   // see test/fixtures/local-deployment.ts). A missing anchor throws ParentNotFoundError
   // from the path walk — re-thrown as the typed MissingTransport.
-  const segment = key === 'web3' ? 'onchain' : key
+  const segment = transportAnchorSegment(key)
   try {
     return await resolvePathToAnchor(
       publicClient as never,

@@ -12,6 +12,8 @@ import {
   resolveTransport,
   summarizeUri,
 } from '../src/mirror/index.js'
+import { containsSwarmKey } from '../src/mirror/transport.js'
+import { validateMirrorUri } from '../src/writes/edge.js'
 
 const enc = (s: string) => new TextEncoder().encode(s)
 
@@ -42,6 +44,271 @@ function mockResponse(
 }
 
 describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
+  // ── Swarm (bzz://) ──────────────────────────────────────────────────────────
+  // ONE table drives both the write guard and the reader: a locator either
+  // confirms AND reads back, or is refused on write. (The PR's first cut let
+  // uppercase / 0x / truncated / ENS forms confirm and then fail every read.)
+  const REF = 'ab'.repeat(32)
+  const KEY = 'cd'.repeat(32)
+  const BZZ_TABLE: { uri: string; readable: boolean; why: string }[] = [
+    { uri: `bzz://${REF}`, readable: true, why: 'root, no slash' },
+    { uri: `bzz://${REF}/`, readable: true, why: 'root' },
+    { uri: `bzz://${REF}/docs/readme.md`, readable: true, why: 'member path' },
+    { uri: `bzz://${REF}/site/`, readable: true, why: 'member directory' },
+    { uri: `bzz://${REF.toUpperCase()}/`, readable: false, why: 'uppercase hex' },
+    { uri: `bzz://0x${REF}/`, readable: false, why: '0x prefix' },
+    { uri: `bzz://${REF.slice(2)}/`, readable: false, why: 'truncated (62 hex)' },
+    { uri: `bzz://${REF}a/`, readable: false, why: '65 hex' },
+    { uri: `bzz://${REF}//x`, readable: false, why: 'empty segment' },
+    { uri: `bzz://${REF}/a/../b`, readable: false, why: 'dot segment' },
+    { uri: `bzz://${REF}/%2e%2e/x`, readable: false, why: 'encoded dot segment' },
+    { uri: `bzz://${REF}/a%2F..%2F..%2Fx`, readable: false, why: 'encoded separator' },
+    { uri: `bzz://${REF}/a%5Cb`, readable: false, why: 'encoded backslash' },
+    { uri: `bzz://${REF}/a%00b`, readable: false, why: 'encoded control character' },
+    { uri: `bzz://${REF}/caf%C3%A9.txt`, readable: true, why: 'encoded UTF-8 name' },
+    { uri: `bzz://${REF}/?q`, readable: false, why: 'query' },
+    { uri: `bzz://${REF}/#k`, readable: false, why: 'fragment' },
+    { uri: 'bzz://myname.eth/', readable: false, why: 'ENS name (mutable, unresolved)' },
+    { uri: `bzz://user@${REF}/`, readable: false, why: 'userinfo' },
+  ]
+
+  it.each(BZZ_TABLE)('bzz write and read agree: $why', ({ uri, readable }) => {
+    const write = () => validateMirrorUri(uri, 'preflight')
+    const parse = () => resolveTransport(uri)
+    if (readable) {
+      expect(write).not.toThrow()
+      expect(parse().scheme).toBe('bzz')
+    } else {
+      expect(write).toThrow()
+      expect(parse).toThrow()
+    }
+  })
+
+  it('bzz resolves only through the configured gateways, keeping root slash and member path', () => {
+    expect(resolveTransport(`bzz://${REF}`).httpUrls()).toEqual([])
+    const urls = (uri: string, swarmGateways: string[]) =>
+      resolveTransport(uri)
+        .httpUrls({ swarmGateways })
+        .map((u) => u.href)
+    expect(urls(`bzz://${REF}`, ['https://bee.example'])).toEqual([
+      `https://bee.example/bzz/${REF}/`,
+    ])
+    expect(urls(`BZZ://${REF}/docs/a.md`, ['https://bee.example/'])).toEqual([
+      `https://bee.example/bzz/${REF}/docs/a.md`,
+    ])
+    // Harmless spellings normalize; a reverse-proxy base path is kept.
+    expect(urls(`bzz://${REF}/`, ['https://Bee.Example:443', 'https://gw.example/bee/'])).toEqual([
+      `https://bee.example/bzz/${REF}/`,
+      `https://gw.example/bee/bzz/${REF}/`,
+    ])
+  })
+
+  it('refuses a Swarm decryption key in ANY mirror form, on write and in every log', async () => {
+    const encrypted = [
+      `bzz://${REF}${KEY}`,
+      `bzz://${REF}${KEY}/file`,
+      `bzz://0x${REF}${KEY}`,
+      `bzz://${REF.toUpperCase()}${KEY}`,
+      `bzz://x.${REF}${KEY}.eth/`,
+      `bzz://${REF}-${KEY}/`,
+      `bzz-raw://${REF}${KEY}`,
+      `swarm://${REF}${KEY}`,
+      // The HTTPS gateway form: the likeliest accident, and not a bzz scheme.
+      `https://api.gateway.ethswarm.org/bzz/${REF}${KEY}/`,
+      `https://gw.example/bytes/${REF}${KEY}`,
+      `https://gw.example/bzz/${REF}%63%64%63%64${KEY.slice(4)}/`,
+      // Other carriers: a subdomain gateway, a query value, other API paths.
+      `https://${REF}${KEY}.bzz.limo/`,
+      `https://gw.example/read?ref=${REF}${KEY}`,
+      `https://gw.example/feeds/${REF}${KEY}`,
+    ]
+    for (const uri of encrypted) {
+      expect(containsSwarmKey(uri)).toBe(true)
+      expect(() => validateMirrorUri(uri, 'preflight')).toThrow(/redacted/)
+      expect(summarizeUri(uri)).not.toContain(KEY.slice(0, 16))
+    }
+    const result = await fetchVerified(encrypted, undefined, {
+      swarmGateways: ['https://bee.example'],
+      fetchImpl: vi.fn() as unknown as typeof fetch,
+    }).catch((error: Error) => error)
+    expect(result).toBeInstanceOf(AllMirrorsFailedError)
+    expect(String(result)).not.toContain(KEY.slice(0, 16))
+    expect(JSON.stringify(result)).not.toContain(KEY.slice(0, 16))
+    // A public 64-hex reference is not a key; neither is inline data: content.
+    for (const uri of [
+      `bzz://${REF}/`,
+      `https://bee.example/bzz/${REF}/`,
+      `https://x.example/${REF}/${KEY}`,
+      `data:,${REF}${KEY}`,
+    ]) {
+      expect(containsSwarmKey(uri)).toBe(false)
+    }
+    // Deliberately broad (documented): any 128-hex token is refused, even one
+    // that is not a Swarm key, because a published key can never be withdrawn.
+    expect(containsSwarmKey(`https://x.example/sha512/${KEY}${KEY}`)).toBe(true)
+  })
+
+  it('validates swarmGateways up front, never per mirror, and never echoes the value', async () => {
+    const fetchImpl = vi.fn()
+    for (const bad of [
+      ['https://good.example', 'https://user:secret@bee.example'],
+      ['https://bee.example/?token=secret'],
+      ['https://bee.example/#secret'],
+      ['ftp://bee.example'],
+      ['not a url secret'],
+      'https://bee.example' as unknown as string[],
+    ]) {
+      const err = await fetchVerified(['data:,ok'], hashContent(enc('ok')), {
+        swarmGateways: bad,
+        fetchImpl,
+      }).catch((e: Error) => e)
+      expect(err).toBeInstanceOf(TypeError)
+      expect(String(err)).not.toContain('secret')
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('bzz without a gateway tries other mirrors without contacting a Bee node', async () => {
+    const uri = `bzz://${REF}/`
+    const fetchImpl = vi.fn()
+    for (const opts of [{}, { swarmGateways: [] }]) {
+      const out = await fetchVerified([uri, 'data:,ok'], hashContent(enc('ok')), {
+        ...opts,
+        fetchImpl,
+      })
+      expect(out.verification).toBe('matches-author')
+      expect(out.mirrorUsed).toBe('data:,ok')
+      expect(out.attempts[0]).toMatchObject({ scheme: 'bzz' })
+      expect(out.attempts[0]?.reason).toContain('swarmGateways')
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('a local Bee node over http needs allowInsecureHttp and allowPrivateHosts', async () => {
+    const fetchImpl = vi.fn(async () => new Response('ok'))
+    const base = {
+      swarmGateways: ['http://localhost:1633'],
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    }
+    const refused = await fetchVerified([`bzz://${REF}/`], hashContent(enc('ok')), base).catch(
+      (e: Error) => e,
+    )
+    expect(refused).toBeInstanceOf(AllMirrorsFailedError)
+    expect(fetchImpl).not.toHaveBeenCalled()
+    const out = await fetchVerified([`bzz://${REF}/`], hashContent(enc('ok')), {
+      ...base,
+      allowInsecureHttp: true,
+      allowPrivateHosts: true,
+    })
+    expect(out.verification).toBe('matches-author')
+    expect(fetchImpl).toHaveBeenCalledWith(`http://localhost:1633/bzz/${REF}/`, expect.anything())
+  })
+
+  it('refuses a response a custom fetchImpl already redirected, for every scheme', async () => {
+    const followed = new Response('ok')
+    Object.defineProperty(followed, 'redirected', { value: true })
+    const crossed = new Response('ok')
+    Object.defineProperty(crossed, 'url', { value: 'http://10.0.0.5/x' })
+    for (const res of [followed, crossed]) {
+      const err = await fetchVerified(['https://cdn.example.com/a'], hashContent(enc('ok')), {
+        fetchImpl: (async () => res) as unknown as typeof fetch,
+      }).catch((e: Error) => e)
+      expect(err).toBeInstanceOf(AllMirrorsFailedError)
+      expect(String(err)).toContain("redirect: 'manual'")
+    }
+  })
+
+  it('records a bounded, normalized scheme for a mirror that fails to parse', async () => {
+    const long = `${'x'.repeat(5000)}://a`
+    const err = (await fetchVerified([long, 'ar://!'], undefined).catch(
+      (e) => e,
+    )) as AllMirrorsFailedError
+    expect(err.attempts.map((a) => a.scheme)).toEqual(['unknown', 'arweave'])
+  })
+
+  it('bzz moves to the next configured gateway instead of following redirects', async () => {
+    const ref = 'ab'.repeat(32)
+    const called: string[] = []
+    const fetchImpl = (async (url: string) => {
+      called.push(url)
+      if (url.startsWith('https://first.example/')) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://elsewhere.example/private' },
+        })
+      }
+      return new Response('ok')
+    }) as typeof fetch
+    const out = await fetchVerified([`bzz://${ref}/`], hashContent(enc('ok')), {
+      swarmGateways: ['https://first.example', 'https://second.example'],
+      fetchImpl,
+    })
+    expect(called).toEqual([
+      `https://first.example/bzz/${ref}/`,
+      `https://second.example/bzz/${ref}/`,
+    ])
+    expect(out.verification).toBe('matches-author')
+  })
+
+  // ADR-0020: a mismatch does not end the search.
+  it('a Bee gateway serving wrong bytes does not hide the next gateway that verifies', async () => {
+    const ref = 'ab'.repeat(32)
+    const called: string[] = []
+    const fetchImpl = (async (url: string) => {
+      called.push(url)
+      return new Response(url.startsWith('https://liar.example/') ? 'evil' : 'ok')
+    }) as typeof fetch
+    const out = await fetchVerified([`bzz://${ref}/`], hashContent(enc('ok')), {
+      swarmGateways: ['https://liar.example', 'https://honest.example'],
+      fetchImpl,
+    })
+    expect(called).toEqual([
+      `https://liar.example/bzz/${ref}/`,
+      `https://honest.example/bzz/${ref}/`,
+    ])
+    expect(out.verification).toBe('matches-author')
+    expect(new TextDecoder().decode(out.bytes)).toBe('ok')
+    expect(out.urlUsed).toBe(`https://honest.example/bzz/${ref}/`)
+    expect(out.attempts).toEqual([
+      expect.objectContaining({
+        url: `https://liar.example/bzz/${ref}/`,
+        scheme: 'bzz',
+        reason: expect.stringContaining('mismatch'),
+      }),
+    ])
+  })
+
+  it('a mismatching mirror falls through to a later mirror that verifies', async () => {
+    const out = await fetchVerified(['data:,stale', 'data:,ok'], hashContent(enc('ok')))
+    expect(out.verification).toBe('matches-author')
+    expect(out.mirrorUsed).toBe('data:,ok')
+    expect(out.attempts).toHaveLength(1)
+    expect(out.attempts[0]?.reason).toContain('mismatch')
+  })
+
+  it('when nothing verifies, returns the FIRST mismatching bytes with every attempt logged', async () => {
+    const out = await fetchVerified(['data:,first', 'data:,second'], hashContent(enc('ok')))
+    expect(out.verification).toBe('mismatch')
+    expect(new TextDecoder().decode(out.bytes)).toBe('first')
+    expect(out.mirrorUsed).toBe('data:,first')
+    expect(out.attempts.map((a) => a.reason)).toEqual([
+      expect.stringContaining('mismatch'),
+      expect.stringContaining('mismatch'),
+    ])
+  })
+
+  it('a claim that cannot verify any bytes (malformed / none) does not try more sources', async () => {
+    const fetchImpl = vi.fn(async () => new Response('ok'))
+    for (const claim of ['0xnot-a-multihash', undefined]) {
+      const out = await fetchVerified(['data:,first', 'https://example.com/second'], claim, {
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      })
+      expect(out.mirrorUsed).toBe('data:,first')
+      expect(out.verification).toBe(claim === undefined ? 'no-claim' : 'malformed-claim')
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
   it('parses https:// to itself', () => {
     const r = resolveTransport('https://example.com/file.bin')
     expect(r.scheme).toBe(TRANSPORT.https)
