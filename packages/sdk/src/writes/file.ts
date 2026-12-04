@@ -22,6 +22,7 @@
 import type { Account, Address, Chain, Hex } from 'viem'
 import { indexerAbi } from '../chain/abi/indexer.js'
 import type { EfsDeployment } from '../chain/deployments.js'
+import type { EfsGasPolicy } from '../chain/gas-policy.js'
 import { hashContent } from '../content/hash.js'
 import { EfsError, WalletRequired } from '../errors.js'
 import { TRANSPORT, transportAnchorSegment, transportKeyForScheme } from '../mirror/transport.js'
@@ -42,6 +43,7 @@ import { buildFileWriteGraph } from './graph.js'
 import {
   type CompletedOnchainStorage,
   DEFAULT_ONCHAIN_AUTO_LIMIT,
+  MultiChunkUnsupported,
   type OnchainPublicClient,
   type OnchainWalletClient,
   PayloadTooLarge,
@@ -232,8 +234,21 @@ export async function resolveMirrors(
       { code: 'InvalidArgument' },
     )
   }
-  if (!forced && bytes.byteLength > limit) {
-    throw new PayloadTooLarge(bytes.byteLength, limit)
+  // A chain gas policy (ADR-0024) caps one chunk per transaction; the SDK writes ONE
+  // chunk, so that is also the most it can store on-chain here. The auto-store cap
+  // shrinks to it, and a forced on-chain write over it is refused — both BEFORE the
+  // transport lookup and any irreversible deploy.
+  const chunkCap = ctx.gasPolicy?.maxChunkBytes
+  if (forced && chunkCap !== undefined && bytes.byteLength > chunkCap) {
+    throw new MultiChunkUnsupported(bytes.byteLength, chunkCap, 'gas-policy')
+  }
+  const autoLimit = chunkCap !== undefined ? Math.min(limit, chunkCap) : limit
+  if (!forced && bytes.byteLength > autoLimit) {
+    throw new PayloadTooLarge(
+      bytes.byteLength,
+      autoLimit,
+      chunkCap !== undefined && autoLimit === chunkCap ? chunkCap : undefined,
+    )
   }
 
   // The web3:// mirror's transport is the `web3` scheme (the /transports/onchain
@@ -273,6 +288,7 @@ export async function resolveMirrors(
     // Re-assert the live chain before each deploy (the wallet may switch networks between
     // the chunk and manager prompts) — same guard the EAS layers use.
     ...(ctx.assertChain !== undefined ? { assertChain: ctx.assertChain } : {}),
+    ...(chunkCap !== undefined ? { maxChunkBytes: chunkCap } : {}),
   })
   // The on-chain store sent `txHashes.length` wallet txs (chunk + manager) before any
   // EAS layer — fold them into the receipt's signatureCount via the orchestrator, and
@@ -302,6 +318,13 @@ export interface FileWriteContext {
    * (16 KB). A per-call `{ storage: 'onchain' }` bypasses it.
    */
   readonly onchainAutoLimit?: number
+  /**
+   * The deployment chain's write gas policy (ADR-0024; `resolveGasPolicy`, honouring
+   * the client's `write.gasPolicy`). When set, each EAS layer is estimated and split
+   * under `maxBatchGas`, and the on-chain store takes at most `maxChunkBytes`.
+   * Omitted ⇒ no estimates, no split, the default limits (unchanged behaviour).
+   */
+  readonly gasPolicy?: EfsGasPolicy
   /**
    * INTERNAL (ADR-0011, `efs.fs.setOverview`): the resolved `/tags/system`
    * definition anchor UID. When present, the file write tags its DATA `system`
@@ -557,6 +580,8 @@ export async function writeFileTier1(
     // Re-assert the live chain before each layer's multiAttest (the submitter prompts
     // once per layer; a wallet that switches chains mid-write fails the next layer closed).
     ...(ctx.assertChain !== undefined ? { assertChain: ctx.assertChain } : {}),
+    // Per-chain gas ceiling (ADR-0024): split each layer's multiAttest under it.
+    ...(ctx.gasPolicy !== undefined ? { maxBatchGas: ctx.gasPolicy.maxBatchGas } : {}),
     ...(onProgress !== undefined
       ? {
           onLayer: (event: LayerResult) =>

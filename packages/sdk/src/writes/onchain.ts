@@ -78,13 +78,21 @@ export class PayloadTooLarge extends EfsError {
   override name = 'PayloadTooLarge'
   readonly bytes: number
   readonly limit: number
-  constructor(bytes: number, limit: number) {
+  /** Set when the limit is this chain's per-transaction chunk size (its gas
+   * policy, ADR-0024) — `{ storage: 'onchain' }` cannot store it either. */
+  readonly chainChunkLimit?: number
+  constructor(bytes: number, limit: number, chainChunkLimit?: number) {
+    const hint =
+      chainChunkLimit !== undefined && bytes > chainChunkLimit
+        ? `This chain caps an on-chain chunk at ${chainChunkLimit} bytes per transaction and the SDK writes one chunk, so \`{ storage: "onchain" }\` cannot store it either — pass \`mirrors: ["ipfs://…"]\` (or another off-chain URI) to host the bytes yourself.`
+        : `Pass \`mirrors: ["ipfs://…"]\` (or another off-chain URI) to host the bytes yourself, or \`{ storage: "onchain" }\` to force on-chain storage (single-chunk only, ~24 KB max).`
     super(
-      `EFS write: content is ${bytes} bytes, over the ${limit}-byte on-chain auto-store cap. Pass \`mirrors: ["ipfs://…"]\` (or another off-chain URI) to host the bytes yourself, or \`{ storage: "onchain" }\` to force on-chain storage (single-chunk only, ~24 KB max).`,
+      `EFS write: content is ${bytes} bytes, over the ${limit}-byte on-chain auto-store cap. ${hint}`,
       { code: 'PayloadTooLarge' },
     )
     this.bytes = bytes
     this.limit = limit
+    if (chainChunkLimit !== undefined) this.chainChunkLimit = chainChunkLimit
   }
 }
 
@@ -97,13 +105,25 @@ export class MultiChunkUnsupported extends EfsError {
   override name = 'MultiChunkUnsupported'
   readonly bytes: number
   readonly maxBytes: number
-  constructor(bytes: number, maxBytes: number) {
+  /** `'gas-policy'` when `maxBytes` is this chain's per-transaction chunk size
+   * (ADR-0024) rather than the EIP-170 code-size ceiling. */
+  readonly limitSource: 'code-size' | 'gas-policy'
+  constructor(
+    bytes: number,
+    maxBytes: number,
+    limitSource: 'code-size' | 'gas-policy' = 'code-size',
+  ) {
+    const why =
+      limitSource === 'gas-policy'
+        ? `This chain caps an on-chain chunk at ${maxBytes} bytes per transaction (its gas policy), and the SDK writes one chunk per file.`
+        : `That is the ${maxBytes}-byte single-chunk on-chain limit.`
     super(
-      `EFS write: content is ${bytes} bytes, over the ${maxBytes}-byte single-chunk on-chain limit. Multi-chunk on-chain storage is not yet supported — pass \`mirrors: ["ipfs://…"]\` to host the bytes off-chain instead.`,
+      `EFS write: content is ${bytes} bytes, over what one on-chain chunk can hold. ${why} Multi-chunk on-chain storage is not yet supported — pass \`mirrors: ["ipfs://…"]\` to host the bytes off-chain instead.`,
       { code: 'MultiChunkUnsupported' },
     )
     this.bytes = bytes
     this.maxBytes = maxBytes
+    this.limitSource = limitSource
   }
 }
 
@@ -163,6 +183,10 @@ export interface OnchainStoreContext {
    *  orphaned storage step). Wired to the same wallet-vs-deployment guard as the EAS layers
    *  (fails closed with `WrongChain`). Omitted ⇒ no check (unit tests). */
   readonly assertChain?: () => Promise<void>
+  /** This chain's per-transaction chunk size (its gas policy's `maxChunkBytes`,
+   *  ADR-0024). A payload over it throws {@link MultiChunkUnsupported} BEFORE any
+   *  deploy. Omitted ⇒ only the EIP-170 single-chunk ceiling applies. */
+  readonly maxChunkBytes?: number
 }
 
 /**
@@ -249,6 +273,13 @@ export async function storeOnchain(
   const fwd = {
     ...(ctx.account !== undefined ? { account: ctx.account } : {}),
     ...(ctx.chain !== undefined ? { chain: ctx.chain } : {}),
+  }
+
+  // A chain whose gas policy caps a chunk below the code-size ceiling (ADR-0024):
+  // refuse before ANY deploy — a chunk over it is a transaction the wallet may not
+  // be able to send.
+  if (ctx.maxChunkBytes !== undefined && bytes.byteLength > ctx.maxChunkBytes) {
+    throw new MultiChunkUnsupported(bytes.byteLength, ctx.maxChunkBytes, 'gas-policy')
   }
 
   // 1. Deploy the SSTORE2 chunk (raw init-code deploy; throws on multi-chunk).

@@ -14,3 +14,4 @@ export {
   type EfsContracts,
   type EfsSchemaUIDs,
 } from './deployments.js'
+export { GAS_POLICIES, resolveGasPolicy, type EfsGasPolicy } from './gas-policy.js'

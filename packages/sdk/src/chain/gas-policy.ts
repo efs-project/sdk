@@ -1,0 +1,97 @@
+/**
+ * Per-chain write gas policy (ADR-0024, Proposed — held until the MetaMask 2^24
+ * check).
+ *
+ * Most chains need none: a write sends one EAS `multiAttest` per dependency layer
+ * and stores on-chain bytes in one SSTORE2 chunk of up to ~24 KB. A chain gets an
+ * entry here when its gas schedule makes those transactions too big for a wallet
+ * that caps a transaction's gas LIMIT at 2^24 (16,777,216).
+ *
+ * Sepolia has one. Since its Amsterdam ("Glamsterdam") fork (EIP-8037/8038) new
+ * storage and new code cost about 5–7x what they did. EIP-7825 caps only the
+ * EXECUTION share of a transaction at 2^24, so the network mines larger gas
+ * limits, but a wallet that clamps the whole limit cannot send them. Measured on
+ * live Sepolia (read-only `eth_simulateV1`, 2026-12-04):
+ *   - an account's first `fs.write` content layer (MIRROR + 3 key ANCHORs + 3
+ *     PROPERTYs) is 16.97M; every extra 32 B of attestation data adds ~111.5k;
+ *   - 5 visibility TAGs in one layer are 19.37M (~3.86M each);
+ *   - an SSTORE2 chunk deploy is ~1,546–1,559 gas per byte + 0.21M (16 KiB =
+ *     25.5M, 24,575 B = 38.2M; about 10,710 B is the most that fits 2^24).
+ * With the entry, every layer is estimated and split under `maxBatchGas`, and the
+ * on-chain store takes at most `maxChunkBytes` (a 9,400-byte chunk is ~14.75M).
+ * The numbers are the v1 Explorer's (contracts PR #72), so both clients behave
+ * the same way. They are fixed, not re-measured at write time: if a chain's prices
+ * change, its entry needs measuring again.
+ *
+ * A chain WITHOUT an entry behaves exactly as before: no estimate calls, no split,
+ * the 16 KiB auto-store default and the ~24 KB single-chunk ceiling.
+ */
+
+import { EfsError } from '../errors.js'
+
+/** The write limits one chain needs. */
+export type EfsGasPolicy = {
+  /**
+   * Highest gas ESTIMATE one `multiAttest` may have. A layer whose estimate is
+   * over it is sent in parts (halved until each part fits, down to single
+   * attestations); a single attestation over it fails closed before anything in
+   * its layer is sent (`GasCeilingExceeded`). The estimate is never passed to the
+   * wallet as a `gas` field — the wallet estimates as usual.
+   */
+  maxBatchGas: bigint
+  /**
+   * Most content bytes one SSTORE2 chunk may hold on this chain. The no-mirrors
+   * auto-store cap becomes `min(write.onchainAutoLimit ?? 16 KiB, maxChunkBytes)`,
+   * and an explicit `{ storage: 'onchain' }` over it throws `MultiChunkUnsupported`
+   * (the SDK writes ONE chunk; multi-chunk writes are not implemented).
+   */
+  maxChunkBytes: number
+}
+
+/** Sepolia's EIP-155 chain id. */
+const SEPOLIA_CHAIN_ID = 11155111
+
+/**
+ * The built-in per-chain table. Only chains whose gas schedule needs it have an
+ * entry; any other chain id resolves to `undefined` (no policy). Same numbers as
+ * the v1 Explorer (contracts PR #72): 15,000,000 leaves ~1.78M of headroom under
+ * 2^24 for estimate drift, and a 9,400-byte chunk deploy is ~14.75M.
+ */
+export const GAS_POLICIES: Readonly<Record<number, EfsGasPolicy>> = Object.freeze({
+  [SEPOLIA_CHAIN_ID]: Object.freeze({ maxBatchGas: 15_000_000n, maxChunkBytes: 9_400 }),
+})
+
+/**
+ * The gas policy a write on `chainId` runs under.
+ *
+ * @param chainId  The deployment's chain id.
+ * @param override The client's `write.gasPolicy`: `undefined` ⇒ the built-in
+ *   table; `false` ⇒ no policy even on a chain with a built-in entry; an object ⇒
+ *   that policy, replacing the built-in entry (or applying one on a chain that has
+ *   none — e.g. a fork that prices like Sepolia under another chain id).
+ * @returns The policy, or `undefined` for none (behaviour exactly as without
+ *   this module).
+ * @throws {EfsError} `InvalidArgument` when an override object is malformed — a
+ *   non-positive ceiling or chunk size would silently disable the limit it names.
+ */
+export function resolveGasPolicy(
+  chainId: number,
+  override?: EfsGasPolicy | false,
+): EfsGasPolicy | undefined {
+  if (override === false) return undefined
+  if (override === undefined) return GAS_POLICIES[chainId]
+  const { maxBatchGas, maxChunkBytes } = override as Partial<EfsGasPolicy>
+  if (typeof maxBatchGas !== 'bigint' || maxBatchGas <= 0n) {
+    throw new EfsError(
+      `EFS write: \`write.gasPolicy.maxBatchGas\` is ${String(maxBatchGas)} — it must be a positive bigint (gas units, e.g. 15_000_000n). Pass \`write.gasPolicy: false\` to turn the policy off.`,
+      { code: 'InvalidArgument' },
+    )
+  }
+  if (typeof maxChunkBytes !== 'number' || !Number.isInteger(maxChunkBytes) || maxChunkBytes <= 0) {
+    throw new EfsError(
+      `EFS write: \`write.gasPolicy.maxChunkBytes\` is ${String(maxChunkBytes)} — it must be a positive integer byte count.`,
+      { code: 'InvalidArgument' },
+    )
+  }
+  return { maxBatchGas, maxChunkBytes }
+}

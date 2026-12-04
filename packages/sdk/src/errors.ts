@@ -80,6 +80,15 @@ export type EfsErrorCode =
    * an attacker suppress a trusted attester's redirect). NOT a spec walk status —
    * an SDK resource bound, like MaxLensesExceeded. */
   | 'RedirectScanTruncated'
+  /** One attestation's `multiAttest` gas estimate is above the chain's gas policy
+   * ceiling (ADR-0024), so it cannot be sent in a part of its own. Rides as the
+   * `cause` of a `WriteNotSentError` — nothing in that layer was sent. */
+  | 'GasCeilingExceeded'
+  /** The chain has a gas policy (ADR-0024) but a batch's gas could not be
+   * estimated (no `estimateContractGas`, no signing account, or the estimate
+   * call failed), so the write stops closed rather than send a batch that may be
+   * too big. Rides as the `cause` of a `WriteNotSentError`. */
+  | 'GasEstimateFailed'
   // --- classifier codes (ADR-0007 §Realization) ---------------------------
   /** Wallet rejected by the user (EIP-1193 `4001`). Benign, not a failure. */
   | 'UserRejected'

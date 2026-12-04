@@ -207,6 +207,21 @@ describe('storeOnchain', () => {
     await expect(storeOnchain(big, ctx)).rejects.toBeInstanceOf(MultiChunkUnsupported)
   })
 
+  it('refuses a payload over ctx.maxChunkBytes (a chain gas policy) before ANY deploy', async () => {
+    const { ctx, calls } = makeCtx()
+    const err = await storeOnchain(new Uint8Array(9_401), { ...ctx, maxChunkBytes: 9_400 }).catch(
+      (e) => e,
+    )
+    expect(err).toBeInstanceOf(MultiChunkUnsupported)
+    expect((err as MultiChunkUnsupported).maxBytes).toBe(9_400)
+    expect((err as MultiChunkUnsupported).limitSource).toBe('gas-policy')
+    expect(String((err as Error).message)).toMatch(/9400 bytes per transaction/)
+    expect(calls).toHaveLength(0)
+    // At the cap it stores as usual (chunk + manager).
+    await storeOnchain(new Uint8Array(9_400), { ...ctx, maxChunkBytes: 9_400 })
+    expect(calls).toHaveLength(2)
+  })
+
   it('aborts between the chunk and manager deploys — never sends the manager tx', async () => {
     const { ctx, calls } = makeCtx()
     const controller = new AbortController()

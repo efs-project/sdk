@@ -32,6 +32,7 @@ import {
   resolveDeployment,
   verifyDeployment,
 } from './chain/deployments.js'
+import { resolveGasPolicy } from './chain/gas-policy.js'
 import { type DecodedAttestation, decodeAttestation } from './decode.js'
 import {
   type AttestationRequest,
@@ -860,6 +861,18 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
   // write's chain/wallet plumbing plus the attester the receipt records. Built per
   // call so a deployment override / account change is reflected. Only ever invoked
   // on a write-capable client (the namespaces are wallet-gated below).
+  // The deployment chain's write gas policy (ADR-0024): the built-in table, or the
+  // client's `write.gasPolicy` override (`false` turns it off). Resolved per write so
+  // a malformed override fails the write that would use it, before any tx.
+  const gasPolicyFor = (chainId: number) => {
+    const policy = resolveGasPolicy(chainId, config.write?.gasPolicy)
+    return policy !== undefined ? { gasPolicy: policy } : {}
+  }
+  const gasCeilingFor = (chainId: number) => {
+    const policy = resolveGasPolicy(chainId, config.write?.gasPolicy)
+    return policy !== undefined ? { maxBatchGas: policy.maxBatchGas } : {}
+  }
+
   const edgeSubmitContext = (): EdgeSubmitContext => {
     // A read-only client (no walletClient) still carries the edge-write methods at
     // runtime (the type hides them). Gate here — matching fs.write/eas — so they throw
@@ -904,6 +917,9 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
       assertChain: () => assertWriteChain(wallet, publicClient, dep.chainId),
       ...(wallet.account !== undefined ? { account: wallet.account } : {}),
       ...(wallet.chain !== undefined ? { chain: wallet.chain } : {}),
+      // Per-chain gas ceiling (ADR-0024): each standalone verb's multiAttest is
+      // estimated and, if over, split (or refused when one record is over).
+      ...gasCeilingFor(dep.chainId),
     }
   }
 
@@ -1141,6 +1157,8 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
           ...(config.write?.onchainAutoLimit !== undefined
             ? { onchainAutoLimit: config.write.onchainAutoLimit }
             : {}),
+          // Per-chain gas policy (ADR-0024): split layers + cap the on-chain chunk.
+          ...gasPolicyFor(dep.chainId),
         } as unknown as FileWriteContext
         return writeFileTier1(path, content, ctx, opts)
       },
@@ -1178,6 +1196,8 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
           ...(config.write?.onchainAutoLimit !== undefined
             ? { onchainAutoLimit: config.write.onchainAutoLimit }
             : {}),
+          // Per-chain gas policy (ADR-0024): split layers + cap the on-chain chunk.
+          ...gasPolicyFor(dep.chainId),
         } as unknown as FileWriteContext
         const overviewCtx = {
           ...baseCtx,
@@ -1556,6 +1576,7 @@ export {
   type EfsTransports,
   type EfsViewRevision,
 } from './chain/deployments.js'
+export { GAS_POLICIES, resolveGasPolicy, type EfsGasPolicy } from './chain/gas-policy.js'
 export * from './errors.js'
 export type {
   AccountProfile,

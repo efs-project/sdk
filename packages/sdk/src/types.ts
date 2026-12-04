@@ -4,6 +4,7 @@
  * NAMED and exported so adding a field later is non-breaking (review C1). */
 
 import type { Address, Hex } from 'viem'
+import type { EfsGasPolicy } from './chain/gas-policy.js'
 import type { ContentHash, VerificationStatus } from './content/hash.js'
 import type { EfsError } from './errors.js'
 import type { Lens } from './lenses/resolve.js'
@@ -494,6 +495,16 @@ export type WriteConfig = {
    * (~24 KB) — a larger value still throws `MultiChunkUnsupported` at store time.
    */
   onchainAutoLimit?: number
+  /**
+   * Per-chain write gas policy override (ADR-0024). Omitted ⇒ the built-in table
+   * (`GAS_POLICIES`: Sepolia splits each EAS layer under 15,000,000 gas per
+   * `multiAttest` and stores at most 9,400 bytes on-chain; every other chain has
+   * no policy). `false` ⇒ no policy even where the table has one (one
+   * `multiAttest` per layer, no gas estimates). An object ⇒ that policy, replacing
+   * the built-in entry — also how to apply Sepolia's limits on a fork under
+   * another chain id.
+   */
+  gasPolicy?: EfsGasPolicy | false
 }
 
 /** Options for `fs.preview`. Reserved now (review A12) so the write-simulation
