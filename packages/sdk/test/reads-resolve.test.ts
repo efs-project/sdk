@@ -16,6 +16,7 @@ import { sepolia } from 'viem/chains'
 import { describe, expect, it } from 'vitest'
 import { EfsError, RpcError } from '../src/errors.js'
 import { createEfsClient } from '../src/index.js'
+import { list } from '../src/reads/list.js'
 import {
   ParentNotFoundError,
   type ResolvePublicClient,
@@ -384,5 +385,42 @@ describe('path-walk RPC failures surface as typed EfsErrors (ADR-0007)', () => {
       },
     }
     await expect(resolvePathToAnchor(client, INDEXER, '/docs')).rejects.toBeInstanceOf(RpcError)
+  })
+})
+
+describe('ParentNotFoundError message: reads vs the createParents:false write', () => {
+  it('a read-side path walk does not give write advice (createParents)', async () => {
+    const { client } = makeResolver({})
+    const err = await resolvePathToAnchor(client, INDEXER, '/nope').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ParentNotFoundError)
+    expect((err as Error).message).toBe(
+      "EFS path resolution failed: the folder segment 'nope' does not exist under (root) (resolving '/nope').",
+    )
+    expect((err as Error).message).not.toMatch(/createParents/)
+  })
+
+  it('fs.list on a missing folder does not mention createParents', async () => {
+    const S = `0x${'0c'.repeat(32)}` as Hex
+    const { client } = makeResolver({})
+    const efsLikeCtx = {
+      account: '0x000000000000000000000000000000000000beef' as Address,
+      deployment: {
+        chainId: 31337,
+        contracts: { indexer: INDEXER, fileView: INDEXER, systemAccount: INDEXER },
+        schemas: { data: S, anchor: S, property: S, tag: S },
+      },
+      publicClient: client,
+    }
+    const err = await list(() => efsLikeCtx as never, '/nope')
+      .byPage()
+      .catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ParentNotFoundError)
+    expect((err as Error).message).not.toMatch(/createParents/)
+  })
+
+  it('the createParents:false write keeps its advice', () => {
+    const err = new ParentNotFoundError('/a/b.txt', [], 'a', { createParentsOptOut: true })
+    expect(err.message).toMatch(/You passed `createParents: false`/)
+    expect(err.message).toMatch(/mkdir -p/)
   })
 })

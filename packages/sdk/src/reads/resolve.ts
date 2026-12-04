@@ -61,13 +61,14 @@ export interface ResolvePublicClient {
 
 /**
  * Raised when a path prefix (a folder on the way to the target) does not exist
- * on-chain and the write opted OUT of creating it (`createParents: false`). By
- * default the write folds the missing ancestor folders into the same write
- * (`mkdir -p`, {@link WriteOptions}); pass `createParents: false` to require the
- * parents to already exist (a typo guard). Carries the full path requested and the
- * exact segment prefix that
- * resolved to `ZERO_UID`, so a caller can mkdir-p the gap or surface a precise
- * "folder X is missing" message.
+ * on-chain. Reads (`fs.list`, `fs.locate`, ...) raise it from the path walk; a
+ * write raises it only when it opted OUT of creating the folders
+ * (`createParents: false`) — by default a write folds the missing ancestor
+ * folders into the same write (`mkdir -p`, {@link WriteOptions}). Carries the
+ * full path requested and the exact segment prefix that resolved to `ZERO_UID`,
+ * so a caller can mkdir-p the gap or surface a precise "folder X is missing"
+ * message. Only the `createParents: false` write's message suggests dropping
+ * that option; a read's message does not mention it.
  */
 export class ParentNotFoundError extends EfsError {
   override name = 'ParentNotFoundError'
@@ -77,10 +78,20 @@ export class ParentNotFoundError extends EfsError {
   readonly resolvedSegments: readonly string[]
   /** The first segment whose name slot was empty under its parent. */
   readonly missingSegment: string
-  constructor(path: string, resolvedSegments: readonly string[], missingSegment: string) {
+  constructor(
+    path: string,
+    resolvedSegments: readonly string[],
+    missingSegment: string,
+    /** Set by a write that passed `createParents: false`: the message then says
+     * how to let the write create the missing folders. */
+    options?: { createParentsOptOut?: boolean },
+  ) {
     const at = resolvedSegments.length > 0 ? `/${resolvedSegments.join('/')}` : '(root)'
+    const advice = options?.createParentsOptOut
+      ? ' You passed `createParents: false`, which requires the parents to already exist — omit it (the default) to create the missing folders in the same write (mkdir -p).'
+      : ''
     super(
-      `EFS path resolution failed: the folder segment '${missingSegment}' does not exist under ${at} (resolving '${path}'). You passed \`createParents: false\`, which requires the parents to already exist — omit it (the default) to create the missing folders in the same write (mkdir -p).`,
+      `EFS path resolution failed: the folder segment '${missingSegment}' does not exist under ${at} (resolving '${path}').${advice}`,
       { code: 'ParentNotFound' },
     )
     this.path = path
