@@ -117,9 +117,11 @@ export function makePinsNs(deps: PinsNsDeps): PinsNs {
         )
       }
       // The anchor must live in the DATA FILE BUCKET (r3741358639): file
-      // resolution finds terminals via `resolveAnchor(parent, name, DATA)`, so
-      // a generic-folder or PROPERTY-key ANCHOR (right schema, wrong bucket)
-      // yields an undiscoverable placement.
+      // resolution finds terminals via `resolveAnchor(parent, name, DATA)`. A
+      // generic-folder ANCHOR is read only as the legacy fallback, so path reads
+      // find the placement until anyone creates the DATA-bucket anchor of that
+      // name (and `fs.list` shows the generic anchor as a folder throughout); a
+      // PROPERTY-key or other typed ANCHOR is never read as a file.
       let anchorBucket: Hex
       try {
         const decoded = decodeAbiParameters(
@@ -135,7 +137,11 @@ export function makePinsNs(deps: PinsNsDeps): PinsNs {
       }
       if (anchorBucket.toLowerCase() !== dep.schemas.data.toLowerCase()) {
         throw new EfsError(
-          `efs.graph.pins.place: the definition ${anchor} lives in bucket ${anchorBucket}, not the DATA file bucket — file resolution can never discover this placement (folder/typed anchors are not file slots).`,
+          `efs.graph.pins.place: the definition ${anchor} lives in bucket ${anchorBucket}, not the DATA file bucket. ${
+            anchorBucket.toLowerCase() === ZERO_UID
+              ? 'A generic (folder) anchor is found as a file by path reads only while no file anchor of that name exists, and the placement disappears once anyone creates one (fs.list shows it as a folder throughout).'
+              : 'File resolution never reads a typed anchor outside the DATA bucket, so nothing would find this placement.'
+          }`,
           { code: 'InvalidArgument' },
         )
       }
