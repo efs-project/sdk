@@ -31,6 +31,7 @@ import {
   type ResolvePublicClient,
   type TagReadPublicClient,
   ZERO_UID,
+  isMissingTransportAnchor,
   planExistingAncestorVisibilityTags,
   resolveOrPlanParents,
   resolvePathToAnchor,
@@ -73,7 +74,9 @@ function schemeOf(uri: string): string {
  * The on-chain fallback is what makes the default `web3://` write usable on a deployment
  * whose `transports` map isn't seeded (e.g. the built-in Sepolia entry).
  *
- * @throws {EfsError} `MissingTransport` when none of the three sources has one.
+ * @throws {EfsError} `MissingTransport` when none of the three sources has one (the
+ *   on-chain `/transports/<segment>` anchor is absent).
+ * @throws {EfsError} `RpcError`, `WrongChain`, … when the anchor lookup's reads fail.
  */
 /** Validate + canonicalize a transport UID BEFORE it can gate irreversible work
  * (r3741115241): on the default no-mirror path the resolved transport rides into
@@ -129,6 +132,8 @@ async function transportDefinitionFor(
       `/transports/${segment}`,
     )
   } catch (cause) {
+    // Only an absent anchor means "no transport"; rethrow node/chain failures typed.
+    if (!isMissingTransportAnchor(cause)) throw cause
     throw new EfsError(
       `EFS write: no transport definition for scheme '${key}'. Pass \`opts.transportDefinition\` (the on-chain /transports/${segment} anchor UID), or use a deployment whose \`transports\` map records it (the deploy seeds these).`,
       { code: 'MissingTransport', cause },
@@ -153,6 +158,8 @@ async function transportDefinitionFor(
  * @throws {EfsError} `InvalidArgument` when `opts.mirrors` is supplied but empty.
  * @throws {EfsError} `InvalidArgument` when `opts.contentType` is not a media type.
  * @throws {EfsError} `MissingTransport` when no transport-definition anchor exists.
+ * @throws {EfsError} `RpcError`, `WrongChain`, … when the transport lookup's reads fail
+ *   (before anything is sent).
  * @throws {PayloadTooLarge} no mirrors + over the auto-cap + no `storage` override.
  * @throws {MultiChunkUnsupported} on-chain payload exceeds one SSTORE2 chunk.
  */

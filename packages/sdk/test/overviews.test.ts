@@ -12,6 +12,7 @@ import { hashContent } from '../src/content/hash.js'
 import { EfsError } from '../src/errors.js'
 import type { ReadContext } from '../src/reads/context.js'
 import { overview } from '../src/reads/overview.js'
+import { ParentNotFoundError, resolvePathToAnchor } from '../src/reads/resolve.js'
 import { type PlannedAttestation, REF, buildFileWriteGraph } from '../src/writes/graph.js'
 import { type OverviewWriteContext, setOverview } from '../src/writes/overview.js'
 
@@ -470,6 +471,48 @@ describe('setOverview — orchestrator (ADR-0011)', () => {
     expect(err).toBeInstanceOf(EfsError)
     expect((err as EfsError).code).toBe('InvalidArgument')
     expect((err as EfsError).message).toMatch(/tags\/system/)
+  })
+
+  it('throws (InvalidArgument) when the path walk THROWS ParentNotFoundError for /tags/system (the real resolver)', async () => {
+    // The client wires resolveAnchorPath to resolvePathToAnchor, which throws for a
+    // missing segment instead of returning ZERO (a fresh deploy without /tags/system).
+    const ctx = {
+      resolveAnchorPath: async (path: string): Promise<Hex> => {
+        throw new ParentNotFoundError(path, ['tags'], 'system')
+      },
+    } as unknown as OverviewWriteContext
+    const err = await setOverview('/docs', '# hi', ctx).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(EfsError)
+    expect((err as EfsError).code).toBe('InvalidArgument')
+    expect((err as EfsError).message).toMatch(/has no '\/tags\/system' tag definition/)
+  })
+
+  it('through the REAL path walk: a deployment with no /tags at all → InvalidArgument', async () => {
+    const root = `0x${'11'.repeat(32)}` as Hex
+    const client = {
+      async readContract(a: { functionName: string; args?: readonly unknown[] }) {
+        if (a.functionName === 'rootAnchorUID') return root
+        if (a.functionName === 'resolvePath') return ZERO // neither `tags` nor `system`
+        throw new Error(`unexpected ${a.functionName}`)
+      },
+    }
+    const indexer = `0x${'22'.repeat(20)}` as Address
+    const ctx = {
+      resolveAnchorPath: (p: string) => resolvePathToAnchor(client as never, indexer, p),
+    } as unknown as OverviewWriteContext
+    const err = await setOverview('/docs', '# hi', ctx).catch((e: unknown) => e)
+    expect((err as EfsError).code).toBe('InvalidArgument')
+    expect((err as EfsError).message).toMatch(/has no '\/tags\/system' tag definition/)
+  })
+
+  it('a non-absence failure resolving /tags/system propagates as itself', async () => {
+    const nodeDown = new EfsError('node down', { code: 'RpcError' })
+    const ctx = {
+      resolveAnchorPath: async (): Promise<Hex> => {
+        throw nodeDown
+      },
+    } as unknown as OverviewWriteContext
+    expect(await setOverview('/docs', '# hi', ctx).catch((e: unknown) => e)).toBe(nodeDown)
   })
 
   it('guards the live chain BEFORE resolving /tags/system (WrongChain, no resolution)', async () => {
