@@ -15,8 +15,8 @@
  * args; these verbs add execution (wallet + account/chain) on top of them.
  */
 
-import type { Account, Address, Chain, Hex } from 'viem'
-import { EasSendUnknown, classifyError, isDefiniteSendRefusal } from '../errors.js'
+import { type Account, type Address, type Chain, type Hex, encodeFunctionData } from 'viem'
+import { EasSendUnknown, EfsError, classifyError, isDefiniteSendRefusal } from '../errors.js'
 import type { Attestation } from '../types.js'
 import { easAbi } from './abi.js'
 import {
@@ -135,79 +135,90 @@ function toAttestation(raw: {
   }
 }
 
+/** The call a write verb hands to `writeContract` (before account/chain extras). */
+type EasWriteCall = {
+  address: Address
+  abi: typeof easAbi
+  functionName: 'attest' | 'multiAttest' | 'revoke'
+  args: readonly unknown[]
+  value: bigint
+}
+
+/**
+ * Build the call and ABI-encode it exactly as `writeContract` will, BEFORE any
+ * request. A failure here (a malformed request: a TypeError in the builder, a
+ * viem `AbiEncoding*`/`InvalidAddress`/`IntegerOutOfRange` error) provably sent
+ * nothing, so it is a definite refusal (`InvalidArgument`) — never
+ * {@link EasSendUnknown}'s "may still mine". viem encodes outside its own send
+ * `try`, so without this the raw encode error reached the send-outcome split
+ * as an unclassified error and read as an unknown send.
+ */
+function prepareCall(op: EasVerbOp, build: () => EasWriteCall): EasWriteCall {
+  try {
+    const call = build()
+    encodeFunctionData({
+      abi: call.abi,
+      functionName: call.functionName,
+      args: call.args,
+    } as Parameters<typeof encodeFunctionData>[0])
+    return call
+  } catch (cause) {
+    const detail =
+      (cause as { shortMessage?: unknown }).shortMessage ?? (cause as { message?: unknown }).message
+    throw new EfsError(
+      `EFS eas.${op}: the request could not be encoded, so nothing was sent${typeof detail === 'string' && detail.length > 0 ? `: ${detail}` : '.'}`,
+      { code: 'InvalidArgument', cause },
+    )
+  }
+}
+
+type EasVerbOp = 'attest' | 'multiAttest' | 'revoke'
+
+/** Run one write verb: wallet + chain guards, pre-send encode, then the send. */
+async function sendVerb(
+  ctx: EasVerbContext,
+  op: EasVerbOp,
+  build: () => EasWriteCall,
+): Promise<Hex> {
+  ctx.requireWallet()
+  await ctx.assertChain?.() // fail closed on a wrong-chain wallet before any tx
+  const wallet = ctx.walletClient as EasWalletClient
+  const call = prepareCall(op, build)
+  try {
+    return await wallet.writeContract({
+      address: call.address,
+      abi: call.abi,
+      functionName: call.functionName,
+      args: call.args,
+      value: call.value,
+      ...txExtras(ctx),
+    })
+  } catch (err) {
+    // Refusal-vs-transport split (r3741189816; the same rule as the layered
+    // submitter and the storage deploys): a code-less transport failure
+    // cannot prove the tx was never broadcast — it may still mine, and a
+    // blind retry duplicates the attestation (or reverts AlreadyRevoked).
+    if (isDefiniteSendRefusal(err)) throw classifyError(err)
+    throw new EasSendUnknown(op, err)
+  }
+}
+
 /** Construct the `efs.eas.*` verb implementations bound to a context. */
 export function makeEasVerbs(ctx: EasVerbContext): EasVerbs {
   return {
-    attest: async (request) => {
-      ctx.requireWallet()
-      await ctx.assertChain?.() // fail closed on a wrong-chain wallet before any tx
-      const wallet = ctx.walletClient as EasWalletClient
-      try {
-        const call = buildAttest(ctx.easAddress, request)
-        return await wallet.writeContract({
-          address: call.address,
-          abi: call.abi,
-          functionName: call.functionName,
-          args: call.args,
-          value: call.value,
-          ...txExtras(ctx),
-        })
-      } catch (err) {
-        // Refusal-vs-transport split (r3741189816; the same rule as the layered
-        // submitter and the storage deploys): a code-less transport failure
-        // cannot prove the tx was never broadcast — it may still mine, and a
-        // blind retry duplicates the attestation (or reverts AlreadyRevoked).
-        if (isDefiniteSendRefusal(err)) throw classifyError(err)
-        throw new EasSendUnknown('attest', err)
-      }
-    },
-    multiAttest: async (requests) => {
-      ctx.requireWallet()
-      await ctx.assertChain?.() // fail closed on a wrong-chain wallet before any tx
-      const wallet = ctx.walletClient as EasWalletClient
-      try {
-        const call = buildMultiAttest(ctx.easAddress, requests)
-        return await wallet.writeContract({
-          address: call.address,
-          abi: call.abi,
-          functionName: call.functionName,
-          args: call.args,
-          value: call.value,
-          ...txExtras(ctx),
-        })
-      } catch (err) {
-        // Refusal-vs-transport split (r3741189816; the same rule as the layered
-        // submitter and the storage deploys): a code-less transport failure
-        // cannot prove the tx was never broadcast — it may still mine, and a
-        // blind retry duplicates the attestation (or reverts AlreadyRevoked).
-        if (isDefiniteSendRefusal(err)) throw classifyError(err)
-        throw new EasSendUnknown('multiAttest', err)
-      }
-    },
-    revoke: async (request) => {
-      ctx.requireWallet()
-      await ctx.assertChain?.() // fail closed on a wrong-chain wallet before any tx
-      const wallet = ctx.walletClient as EasWalletClient
-      try {
-        return await wallet.writeContract({
-          address: ctx.easAddress,
-          abi: easAbi,
-          functionName: 'revoke',
-          args: [
-            { schema: request.schema, data: { uid: request.uid, value: request.value ?? 0n } },
-          ] as const,
-          value: request.value ?? 0n,
-          ...txExtras(ctx),
-        })
-      } catch (err) {
-        // Refusal-vs-transport split (r3741189816; the same rule as the layered
-        // submitter and the storage deploys): a code-less transport failure
-        // cannot prove the tx was never broadcast — it may still mine, and a
-        // blind retry duplicates the attestation (or reverts AlreadyRevoked).
-        if (isDefiniteSendRefusal(err)) throw classifyError(err)
-        throw new EasSendUnknown('revoke', err)
-      }
-    },
+    attest: (request) => sendVerb(ctx, 'attest', () => buildAttest(ctx.easAddress, request)),
+    multiAttest: (requests) =>
+      sendVerb(ctx, 'multiAttest', () => buildMultiAttest(ctx.easAddress, requests)),
+    revoke: (request) =>
+      sendVerb(ctx, 'revoke', () => ({
+        address: ctx.easAddress,
+        abi: easAbi,
+        functionName: 'revoke',
+        args: [
+          { schema: request.schema, data: { uid: request.uid, value: request.value ?? 0n } },
+        ] as const,
+        value: request.value ?? 0n,
+      })),
     getAttestation: async (uid) => {
       if (uid === ZERO_UID) return undefined
       try {

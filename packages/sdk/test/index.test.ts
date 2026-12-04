@@ -22,6 +22,12 @@ import {
   resolveLens,
 } from '../src/index.js'
 import { createMockProvider } from './helpers/mock-eip1193.js'
+import {
+  MASKED_SEND_ERRORS,
+  WALLET_NAMESPACE_MISSING,
+  type WalletSendError,
+  rawProviderError,
+} from './helpers/wallet-send-errors.js'
 
 // An UNREGISTERED chain — Sepolia (11155111) is now seeded in the built-in registry, so
 // these "the verb is wired" tests use a chain with no EFS deployment, where reaching
@@ -472,6 +478,10 @@ describe('efs.index (repair verb) — honesty regressions', () => {
     receiptStatus: '0x0' | '0x1'
     receiptError?: boolean
     sendError?: boolean
+    /** eth_sendTransaction throws this provider error (and wallet_sendTransaction,
+     * viem's fallback retry, throws `retryError`, or -32601 when unset). */
+    sendProviderError?: WalletSendError
+    retryError?: WalletSendError
   }) {
     const selGetAttestation = toFunctionSelector('getAttestation(bytes32)')
     const selIsIndexed = toFunctionSelector('isIndexed(bytes32)')
@@ -532,7 +542,13 @@ describe('efs.index (repair verb) — honesty regressions', () => {
         },
         eth_sendTransaction: () => {
           if (opts.sendError) throw new Error('fetch failed: socket hang up') // no code
+          if (opts.sendProviderError) throw rawProviderError(opts.sendProviderError)
           return U(0x77)
+        },
+        wallet_sendTransaction: () => {
+          throw opts.retryError !== undefined
+            ? rawProviderError(opts.retryError)
+            : WALLET_NAMESPACE_MISSING()
         },
         eth_getTransactionReceipt: () => {
           if (opts.receiptError) throw new Error('rpc lost mid-wait')
@@ -600,6 +616,20 @@ describe('efs.index (repair verb) — honesty regressions', () => {
     expect((err as IndexSendUnknown).op).toBe('index')
     expect(String((err as Error).message)).toMatch(/UNKNOWN and it may STILL MINE/)
   })
+
+  for (const [label, sendErr, retryErr] of MASKED_SEND_ERRORS) {
+    it(`${label} → IndexSendUnknown after exactly one eth_sendTransaction`, async () => {
+      const { efs, provider } = harness({
+        attSchema: DEP.schemas.redirect,
+        receiptStatus: '0x1',
+        sendProviderError: sendErr,
+        ...(retryErr !== undefined ? { retryError: retryErr } : {}),
+      })
+      const err = await efs.index(U(0xabc)).catch((e) => e)
+      expect(err).toBeInstanceOf(IndexSendUnknown)
+      expect(provider.callCount('eth_sendTransaction')).toBe(1)
+    })
+  }
 
   it('a lost receipt AFTER broadcast throws IndexUnconfirmed carrying the in-flight tx hash', async () => {
     // r3740769007: the tx broadcast (eth_sendTransaction succeeded) but the

@@ -24,6 +24,12 @@ import {
   WriteUidsUnknownError,
   submitWriteTier1,
 } from '../src/writes/submit.js'
+import {
+  AMBIGUOUS_SEND_ERRORS,
+  MASKED_SEND_ERRORS,
+  REVERT_SEND_ERRORS,
+  viemSendError,
+} from './helpers/wallet-send-errors.js'
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -50,6 +56,8 @@ const TRANSPORTS_ROOT = uid(0x2b) // /transports — every TRANSPORT hangs under
 const CONTENT_HASH = hashContent(new Uint8Array([1, 2, 3])) // must MATCH the bytes
 const EXISTING_DATA = uid(0x400)
 const EXISTING_ANCHOR = uid(0xea00)
+const HASH_KEY = uid(0x4a51) // the contentHash key-anchor under EXISTING_DATA
+const HASH_PROP = uid(0x4a52) // the submitter's contentHash PROPERTY on EXISTING_DATA
 const ACCOUNT: Address = '0x00000000000000000000000000000000000acc01'
 
 const baseInput = {
@@ -142,6 +150,9 @@ interface MockChainOptions {
   hardlinkSchema?: Hex
   /** Override the submitter's mirror count on the hardlink target (default 1n). */
   hardlinkMirrorCount?: bigint
+  /** The submitter's `contentHash` value on the hardlink target (default the
+   * canonical hash; `null` = no binding at all). */
+  hardlinkContentHash?: string | null
   /** Override the schema the mock reports for EXISTING_ANCHOR (default ANCHOR). */
   anchorSchema?: Hex
   /** Override EXISTING_ANCHOR's slot parent (default PARENT). */
@@ -154,6 +165,8 @@ interface MockChainOptions {
   transportErrorOnCall?: number
   /** Layer at which `writeContract` fails with an AMBIGUOUS JSON-RPC error. */
   rpcErrorOnCall?: number
+  /** Layer at which `writeContract` throws exactly `error` (e.g. a real viem-wrapped send error). */
+  sendErrorOnCall?: { call: number; error: unknown }
   /** Layer (1-based call index) whose receipt reports `status: 'reverted'`. */
   receiptRevertOnCall?: number
   /** Layer (1-based call index) whose `waitForTransactionReceipt` THROWS (the tx was
@@ -217,6 +230,7 @@ function makeMockChain(opts: MockChainOptions = {}) {
       if (opts.transportErrorOnCall === thisCall) {
         throw new Error('fetch failed: socket hang up') // NO code anywhere — pure transport loss
       }
+      if (opts.sendErrorOnCall?.call === thisCall) throw opts.sendErrorOnCall.error
       if (opts.rpcErrorOnCall === thisCall) {
         // The node ANSWERED — but 'already known' means the tx is already in
         // the mempool and may mine (r3741791441): NOT a never-sent proof.
@@ -294,6 +308,17 @@ function makeMockChain(opts: MockChainOptions = {}) {
             ),
           }
         }
+        if (queried === HASH_PROP) {
+          // The submitter's contentHash PROPERTY on the hardlink target.
+          return {
+            uid: queried,
+            schema: SCHEMAS.property,
+            data: encodeAbiParameters(
+              [{ type: 'string' }],
+              [opts.hardlinkContentHash ?? CONTENT_HASH],
+            ),
+          }
+        }
         if (queried === EXISTING_ANCHOR) {
           return {
             uid: queried,
@@ -317,8 +342,24 @@ function makeMockChain(opts: MockChainOptions = {}) {
       if (args.functionName === 'getReferencingBySchemaAndAttester') {
         return (opts.hardlinkMirrorCount ?? 1n) > 0n ? [uid(0x3141)] : []
       }
+      // The readability proof's contentHash lookup on the hardlink target:
+      // key-anchor → the submitter's active binding → the PROPERTY.
+      if (args.functionName === 'getActivePinTarget') {
+        const [keyAnchor, attester] = (args.args ?? []) as [Hex, Address]
+        return keyAnchor === HASH_KEY && attester.toLowerCase() === ACCOUNT.toLowerCase()
+          ? HASH_PROP
+          : ZERO_UID
+      }
       if (args.functionName === 'resolveAnchor') {
-        const [, name, forSchema] = (args.args ?? []) as [Hex, string, Hex]
+        const [target, name, forSchema] = (args.args ?? []) as [Hex, string, Hex]
+        if (
+          target === EXISTING_DATA &&
+          name === 'contentHash' &&
+          forSchema === SCHEMAS.property &&
+          opts.hardlinkContentHash !== null
+        ) {
+          return HASH_KEY
+        }
         return claimed.find((c) => c.name === name && c.forSchema === forSchema)?.uid ?? ZERO_UID
       }
       throw new Error(`mock: unexpected readContract ${args.functionName}`)
@@ -343,6 +384,7 @@ function makeMockChain(opts: MockChainOptions = {}) {
     publicClient,
     easAddress: EAS,
     indexerAddress: '0x0000000000000000000000000000000000001dc5' as Address,
+    edgeResolverAddress: '0x000000000000000000000000000000000000ed6e' as Address,
     account: ACCOUNT,
   }
   return {
@@ -692,6 +734,63 @@ describe('submitWriteTier1 — hardlink plan', () => {
     expect((err as { code?: string }).code).toBe('InvalidArgument')
     expect(String((err as Error).message)).toMatch(/NO active mirror/)
     expect(String((err as Error).message)).toMatch(/efs\.mirrors\.add/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('REFUSES a mirrored DATA with NO contentHash by the submitter — default reads would throw MissingContentHash', async () => {
+    // A mirror alone is not enough: reads scope the contentHash to the placement
+    // attester, and readText/readBytes/readJson (verify on by default) throw
+    // MissingContentHash without one.
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    const { ctx, sent } = makeMockChain({ hardlinkContentHash: null })
+    const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/no `contentHash` attested by/)
+    expect(String((err as Error).message)).toMatch(/MissingContentHash/)
+    // The fix names BOTH steps.
+    expect(String((err as Error).message)).toMatch(/efs\.mirrors\.add/)
+    expect(String((err as Error).message)).toMatch(/efs\.props\.set\(.*'contentHash'/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('REFUSES a DATA whose submitter contentHash is MALFORMED — default reads would throw MalformedClaim', async () => {
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    const { ctx, sent } = makeMockChain({ hardlinkContentHash: 'not-a-hash' })
+    const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/MALFORMED `contentHash`/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('FAILS CLOSED on a hardlink submission without ctx.edgeResolverAddress (the contentHash read)', async () => {
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    const { ctx, sent } = makeMockChain()
+    const bare = { ...ctx, edgeResolverAddress: undefined } as SubmitContext
+    const err = await submitWriteTier1(plan, bare).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/edgeResolverAddress/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('FAILS CLOSED on a hardlink plan without the propertySchemaUID stamp', async () => {
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    const stripped = { ...plan, propertySchemaUID: undefined } as typeof plan
+    const { ctx, sent } = makeMockChain()
+    const err = await submitWriteTier1(stripped, ctx).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/propertySchemaUID stamp/)
     expect(sent).toHaveLength(0)
   })
 
@@ -1248,5 +1347,60 @@ describe('submitWriteTier1 — partial-write boundary: three distinct failure mo
     // Layers 1 + 2 landed (2 + 7 = 9 refs) — prior-layer refs preserved.
     expect(we.landed.size).toBe(9)
     expect(String(we.message)).toMatch(/mined and reverted/)
+  })
+})
+
+describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-send risk)', () => {
+  // The submitter half of the matrix in errors.test.ts: each wallet shape goes
+  // through viem's real writeContract wrapping, then into the layered submitter.
+  const contentTypeSlot = { name: 'contentType', forSchema: SCHEMAS.property, uid: uid(0x6a11) }
+  for (const [label, shape] of AMBIGUOUS_SEND_ERRORS) {
+    it(`${label} → WriteSendUnknownError, never WriteNotSentError, no resend`, async () => {
+      const plan = buildFileWriteGraph(bytesInput)
+      const error = await viemSendError(shape)
+      // A rival also claims a planned slot as call 2 arrives, so `slotRaceExplains`
+      // WOULD explain a refusal: the resend branch must still not fire for an
+      // ambiguous send (the first tx may be in the mempool and mine).
+      const { ctx, sent } = makeMockChain({
+        slotRace: { call: 2, slot: contentTypeSlot, as: 'reverted' },
+        sendErrorOnCall: { call: 2, error },
+      })
+      const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(WriteSendUnknownError)
+      expect(err).not.toBeInstanceOf(WriteNotSentError)
+      expect((err as WriteSendUnknownError).layer).toBe(2)
+      expect(sent).toHaveLength(1) // layer 1 only; layer 2 never re-sent
+    })
+  }
+
+  for (const [label, shape] of REVERT_SEND_ERRORS) {
+    it(`control: ${label} → WriteNotSentError (a definite refusal)`, async () => {
+      const plan = buildFileWriteGraph(bytesInput)
+      const { ctx } = makeMockChain({
+        sendErrorOnCall: { call: 2, error: await viemSendError(shape) },
+      })
+      const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(WriteNotSentError)
+    })
+  }
+
+  for (const [label, sendErr, retryErr] of MASKED_SEND_ERRORS) {
+    it(`${label} → WriteSendUnknownError, never WriteNotSentError`, async () => {
+      const plan = buildFileWriteGraph(bytesInput)
+      const error = await viemSendError(sendErr, retryErr)
+      const { ctx, sent } = makeMockChain({ sendErrorOnCall: { call: 2, error } })
+      const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(WriteSendUnknownError)
+      expect(err).not.toBeInstanceOf(WriteNotSentError)
+      expect(sent).toHaveLength(1)
+    })
+  }
+
+  it('control: a user rejection (4001) → WriteNotSentError', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const error = await viemSendError({ code: 4001, message: 'User rejected the request.' })
+    const { ctx } = makeMockChain({ sendErrorOnCall: { call: 2, error } })
+    const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
   })
 })

@@ -5,11 +5,13 @@ import {
   RpcError as ViemRpcError,
   toFunctionSelector,
 } from 'viem'
+import { sepolia } from 'viem/chains'
 import { describe, expect, it } from 'vitest'
 import { easAbi } from '../src/eas/index.js'
 import {
   ContractReverted,
   Disconnected,
+  EasSendUnknown,
   EfsError,
   RpcError,
   SchemaMismatchError,
@@ -18,7 +20,19 @@ import {
   UserRejected,
   WalletRequired,
   classifyError,
+  isDefiniteSendRefusal,
 } from '../src/errors.js'
+import { createEfsClient } from '../src/index.js'
+import {
+  ACCOUNT,
+  AMBIGUOUS_SEND_ERRORS,
+  MASKED_SEND_ERRORS,
+  REVERT_SEND_ERRORS,
+  type WalletSendError,
+  rawProviderError,
+  viemSendError,
+  walletProvider,
+} from './helpers/wallet-send-errors.js'
 
 describe('classifyError (ADR-0007 classifier)', () => {
   it('is idempotent — an existing EfsError passes through unchanged', () => {
@@ -154,5 +168,126 @@ describe('classifyError (ADR-0007 classifier)', () => {
     const out = classifyError(revert)
     const found = out.walk((e) => e instanceof ContractFunctionRevertedError)
     expect(found).toBe(revert)
+  })
+})
+
+describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-send risk)', () => {
+  // viem's getContractError turns ANY -32603 with a message into a
+  // ContractFunctionRevertedError — even with no revert data. MetaMask wraps
+  // node mempool errors ('already known', ...) that way, so the tx may already
+  // be broadcast. Without revert evidence it must not read as a definite
+  // refusal ("not sent, retry is safe"). The submitter half of this matrix is
+  // in writes-submit.test.ts under the same describe name.
+  const SCHEMA = `0x${'a3'.repeat(32)}` as const
+  const attestRequest = {
+    schema: SCHEMA,
+    data: {
+      recipient: ACCOUNT,
+      expirationTime: 0n,
+      revocable: true,
+      refUID: `0x${'00'.repeat(32)}`,
+      data: '0x',
+    },
+  } as never
+
+  async function easAttestError(err: WalletSendError, retryErr?: WalletSendError) {
+    const provider = walletProvider(err, retryErr)
+    const efs = createEfsClient({ provider: provider as never, chain: sepolia, account: ACCOUNT })
+    const out = await efs.eas.attest(attestRequest).catch((e: unknown) => e)
+    return { out, sends: provider.count('eth_sendTransaction') }
+  }
+
+  for (const [label, shape] of AMBIGUOUS_SEND_ERRORS) {
+    describe(label, () => {
+      it('raw provider error → not a definite refusal', () => {
+        const err = rawProviderError(shape)
+        expect(classifyError(err).code).not.toBe('ContractReverted')
+        expect(isDefiniteSendRefusal(err)).toBe(false)
+      })
+
+      it('through viem writeContract wrapping → RpcError, not a definite refusal', async () => {
+        const err = await viemSendError(shape)
+        const out = classifyError(err)
+        expect(out).toBeInstanceOf(RpcError)
+        expect(out.code).not.toBe('ContractReverted')
+        expect(out.cause).toBe(err)
+        expect(isDefiniteSendRefusal(err)).toBe(false)
+      })
+
+      it('efs.eas.attest → EasSendUnknown after exactly one send', async () => {
+        const { out, sends } = await easAttestError(shape)
+        expect(out).toBeInstanceOf(EasSendUnknown)
+        expect(sends).toBe(1)
+      })
+    })
+  }
+
+  it("the RpcError headline names the wrapped node message ('already known')", async () => {
+    const shape = AMBIGUOUS_SEND_ERRORS[0]?.[1] as WalletSendError
+    expect(classifyError(await viemSendError(shape)).shortMessage).toBe(
+      'Internal JSON-RPC error (code -32603): already known',
+    )
+  })
+
+  it("the headline shows the wallet's text from `data`, not a repeat of the -32603 message", async () => {
+    const err = await viemSendError({
+      code: -32603,
+      message: 'Internal JSON-RPC error.',
+      data: 'already known',
+    })
+    expect(classifyError(err).shortMessage).toBe(
+      'Internal JSON-RPC error (code -32603): already known',
+    )
+  })
+
+  it('a non-string `data.data` is RpcError, not definite, and its headline hides the viem decode TypeError', async () => {
+    const err = await viemSendError({
+      code: -32603,
+      message: 'Internal JSON-RPC error.',
+      data: { data: { foo: 1 } },
+    })
+    const out = classifyError(err)
+    expect(out).toBeInstanceOf(RpcError)
+    expect(isDefiniteSendRefusal(err)).toBe(false)
+    expect(out.shortMessage).not.toMatch(/is not a function/)
+    expect(out.shortMessage).toMatch(/non-string data \(object\)/)
+  })
+
+  for (const [label, shape] of REVERT_SEND_ERRORS) {
+    it(`control: ${label} → ContractReverted, a definite refusal`, async () => {
+      const err = await viemSendError(shape)
+      const out = classifyError(err)
+      expect(out).toBeInstanceOf(ContractReverted)
+      expect(isDefiniteSendRefusal(err)).toBe(true)
+      const { out: easOut } = await easAttestError(shape)
+      expect(easOut).toBeInstanceOf(ContractReverted)
+    })
+  }
+
+  it('control: a bare code-3 revert with no data stays ContractReverted', async () => {
+    const err = await viemSendError({ code: 3, message: 'execution reverted' })
+    expect(classifyError(err)).toBeInstanceOf(ContractReverted)
+    expect(isDefiniteSendRefusal(err)).toBe(true)
+  })
+
+  // viem retries a -32000 send as `wallet_sendTransaction` and throws the
+  // RETRY's error, so a 4200/4100 from a send can mask an 'already known' tx.
+  for (const [label, sendErr, retryErr] of MASKED_SEND_ERRORS) {
+    it(`${label} → not a definite refusal; eas.attest is EasSendUnknown after one send`, async () => {
+      const err = await viemSendError(sendErr, retryErr)
+      expect(isDefiniteSendRefusal(err)).toBe(false)
+      const { out, sends } = await easAttestError(sendErr, retryErr)
+      expect(out).toBeInstanceOf(EasSendUnknown)
+      expect(sends).toBe(1)
+    })
+  }
+
+  it('control: a user rejection (4001) is still a definite refusal', async () => {
+    const shape = { code: 4001, message: 'User rejected the request.' }
+    const err = await viemSendError(shape)
+    expect(classifyError(err)).toBeInstanceOf(UserRejected)
+    expect(isDefiniteSendRefusal(err)).toBe(true)
+    const { out } = await easAttestError(shape)
+    expect(out).toBeInstanceOf(UserRejected)
   })
 })

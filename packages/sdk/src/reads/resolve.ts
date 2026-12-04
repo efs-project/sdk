@@ -41,6 +41,7 @@ import { edgeResolverAbi } from '../chain/abi/edgeResolver.js'
 import { indexerAbi } from '../chain/abi/indexer.js'
 import { EfsError } from '../errors.js'
 import { type CanonicalName, encodeName } from '../names/segment.js'
+import { read } from './context.js'
 
 /** The empty UID (`bytes32(0)`) — the kernel's "name slot is empty" sentinel and
  * the seed type for the generic (folder) anchor flavor. */
@@ -60,13 +61,14 @@ export interface ResolvePublicClient {
 
 /**
  * Raised when a path prefix (a folder on the way to the target) does not exist
- * on-chain and the write opted OUT of creating it (`createParents: false`). By
- * default the write folds the missing ancestor folders into the same write
- * (`mkdir -p`, {@link WriteOptions}); pass `createParents: false` to require the
- * parents to already exist (a typo guard). Carries the full path requested and the
- * exact segment prefix that
- * resolved to `ZERO_UID`, so a caller can mkdir-p the gap or surface a precise
- * "folder X is missing" message.
+ * on-chain. Reads (`fs.list`, `fs.locate`, ...) raise it from the path walk; a
+ * write raises it only when it opted OUT of creating the folders
+ * (`createParents: false`) — by default a write folds the missing ancestor
+ * folders into the same write (`mkdir -p`, {@link WriteOptions}). Carries the
+ * full path requested and the exact segment prefix that resolved to `ZERO_UID`,
+ * so a caller can mkdir-p the gap or surface a precise "folder X is missing"
+ * message. Only the `createParents: false` write's message suggests dropping
+ * that option; a read's message does not mention it.
  */
 export class ParentNotFoundError extends EfsError {
   override name = 'ParentNotFoundError'
@@ -76,10 +78,20 @@ export class ParentNotFoundError extends EfsError {
   readonly resolvedSegments: readonly string[]
   /** The first segment whose name slot was empty under its parent. */
   readonly missingSegment: string
-  constructor(path: string, resolvedSegments: readonly string[], missingSegment: string) {
+  constructor(
+    path: string,
+    resolvedSegments: readonly string[],
+    missingSegment: string,
+    /** Set by a write that passed `createParents: false`: the message then says
+     * how to let the write create the missing folders. */
+    options?: { createParentsOptOut?: boolean },
+  ) {
     const at = resolvedSegments.length > 0 ? `/${resolvedSegments.join('/')}` : '(root)'
+    const advice = options?.createParentsOptOut
+      ? ' You passed `createParents: false`, which requires the parents to already exist — omit it (the default) to create the missing folders in the same write (mkdir -p).'
+      : ''
     super(
-      `EFS path resolution failed: the folder segment '${missingSegment}' does not exist under ${at} (resolving '${path}'). You passed \`createParents: false\`, which requires the parents to already exist — omit it (the default) to create the missing folders in the same write (mkdir -p).`,
+      `EFS path resolution failed: the folder segment '${missingSegment}' does not exist under ${at} (resolving '${path}').${advice}`,
       { code: 'ParentNotFound' },
     )
     this.path = path
@@ -135,7 +147,7 @@ export async function resolvePathToAnchor(
 ): Promise<Hex> {
   const segments = splitPath(path) // human — for error messages
   const canonical = segments.map(encodeName) // encode-early: throws before any read
-  const root = (await publicClient.readContract({
+  const root = (await read(publicClient, {
     address: indexerAddr,
     abi: indexerAbi,
     functionName: 'rootAnchorUID',
@@ -144,7 +156,7 @@ export async function resolvePathToAnchor(
   let parent = root
   const resolved: string[] = []
   for (let i = 0; i < canonical.length; i++) {
-    const child = (await publicClient.readContract({
+    const child = (await read(publicClient, {
       address: indexerAddr,
       abi: indexerAbi,
       functionName: 'resolvePath',
@@ -181,7 +193,7 @@ export async function resolveFilePathToAnchor(
   if (segments.length === 0) return ZERO_UID // the root is a folder, never a file
   const canonical = segments.map(encodeName) // encode-early: throws before any read
 
-  const root = (await publicClient.readContract({
+  const root = (await read(publicClient, {
     address: indexerAddr,
     abi: indexerAbi,
     functionName: 'rootAnchorUID',
@@ -191,7 +203,7 @@ export async function resolveFilePathToAnchor(
   let parent = root
   const resolved: string[] = []
   for (let i = 0; i < canonical.length - 1; i++) {
-    const child = (await publicClient.readContract({
+    const child = (await read(publicClient, {
       address: indexerAddr,
       abi: indexerAbi,
       functionName: 'resolvePath',
@@ -205,7 +217,7 @@ export async function resolveFilePathToAnchor(
   // The file leaf: the DATA-typed slot first (where the SDK writes file anchors),
   // then the generic slot as a fallback (legacy file anchors / router parity).
   const leaf = canonical[canonical.length - 1] as CanonicalName
-  const dataAnchor = (await publicClient.readContract({
+  const dataAnchor = (await read(publicClient, {
     address: indexerAddr,
     abi: indexerAbi,
     functionName: 'resolveAnchor',
@@ -213,7 +225,7 @@ export async function resolveFilePathToAnchor(
   })) as Hex
   if (dataAnchor !== ZERO_UID) return dataAnchor
 
-  return (await publicClient.readContract({
+  return (await read(publicClient, {
     address: indexerAddr,
     abi: indexerAbi,
     functionName: 'resolvePath',
@@ -312,7 +324,7 @@ export async function resolveOrPlanParents(
   const canonicalParents = parentSegments.map(encodeName)
   const canonicalFileName = encodeName(fileName)
 
-  const root = (await publicClient.readContract({
+  const root = (await read(publicClient, {
     address: indexerAddr,
     abi: indexerAbi,
     functionName: 'rootAnchorUID',
@@ -325,7 +337,7 @@ export async function resolveOrPlanParents(
   const existingAncestorUIDs: Hex[] = []
   for (let i = 0; i < canonicalParents.length; i++) {
     const segment = canonicalParents[i] as CanonicalName
-    const child = (await publicClient.readContract({
+    const child = (await read(publicClient, {
       address: indexerAddr,
       abi: indexerAbi,
       functionName: 'resolvePath',
@@ -452,7 +464,7 @@ export async function planExistingAncestorVisibilityTags(
   // (Promise.all), so covering the FULL chain costs no extra round trips.
   const exists = await Promise.all(
     bottomUp.map(async (ancestor) => {
-      const [hasTag] = (await publicClient.readContract({
+      const [hasTag] = (await read(publicClient, {
         address: input.edgeResolver,
         abi: edgeResolverAbi,
         functionName: 'getActiveTagWeight',

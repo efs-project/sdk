@@ -322,6 +322,7 @@ export function buildPlacementPinPlan(
     hardlinkDataUID: dataUID,
     dataSchemaUID: schemas.data,
     mirrorSchemaUID: schemas.mirror,
+    propertySchemaUID: schemas.property,
     anchorSchemaUID: schemas.anchor,
     existingAnchorUID: anchor,
     existingAnchorForSchema: schemas.data,
@@ -373,7 +374,7 @@ export function buildRedirectPlan(
   }
   // SYMLINK plans carry the readability-gate stamps (r3741562776): the
   // exported builder pairs with the exported submitters, and the layered
-  // boundary re-runs the direct-DATA mirror proof off these — without them the
+  // boundary re-runs the direct-DATA readability proof (mirror + contentHash) off these — without them the
   // raw pair could author an unreadable symlink the namespace verb refuses.
   if (kind === REDIRECT_KIND.symlink) {
     return {
@@ -382,6 +383,7 @@ export function buildRedirectPlan(
       symlinkTargetUID: to,
       dataSchemaUID: schemas.data,
       mirrorSchemaUID: schemas.mirror,
+      propertySchemaUID: schemas.property,
       attestations: [redirect],
     }
   }

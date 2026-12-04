@@ -28,17 +28,41 @@
  * ## DirEntry mapping
  *
  * Each `FileSystemItem` maps to a {@link DirEntry}: `name`, `kind` (`isFolder` →
- * `'dir'`, else `'file'`), and the anchoring UID — `anchorUID` for a dir (the
- * folder's own anchor) or `dataUID` for a file (its placement's DATA UID, the
- * item's `uid`).
+ * `'dir'`, else `'file'`), and `anchorUID` = the item's `uid`. BOTH directory views
+ * build their items in `EFSFileView._buildFileSystemItems`, which sets `uid` to the
+ * CHILD ANCHOR for folders AND files alike — never the file's DATA.
+ *
+ * A file entry's `dataUID` is therefore resolved separately: the DATA that wins at
+ * the file's anchor under the SAME lens the listing used, via the shared
+ * {@link readWinningPlacement} (`getFilesAtPath(anchor, attesters, DATA_SCHEMA_UID,
+ * …)` — exactly step 2 of `locate`/`fs.read`'s literal path walk). The per-file reads
+ * run in concurrent chunks of at most {@link FILE_RESOLVE_CONCURRENCY}, so a page never
+ * fires an unbounded burst at the RPC (`limit` has no upper cap); on a
+ * multicall-batching client each chunk folds into a few aggregate calls (viem splits a
+ * batch by calldata size — the SDK-constructed client raises that to 8 KiB; a
+ * user-supplied client keeps its own batching, or none). When no lens attester placed
+ * DATA at the anchor (an anchor with no live placement under this lens), the entry
+ * carries no `dataUID` — absence, not an error. Symlinks are NOT followed here
+ * (the listing reports the literal placement, like `locate` without
+ * `followRedirects`).
+ *
+ * The page read and the per-file reads are NOT pinned to one block. Each is a valid
+ * chain state on its own (anchors are permanent; a file's `dataUID` is the winner as
+ * of its own read — the same answer `locate` gives at that moment), and pinning would
+ * cost more than it buys here: the `ReadPublicClient`/`ReadSource` seam carries
+ * no block parameter, viem caches `getBlockNumber` (a write-then-list could read a
+ * pre-write block), and a fallback or load-balanced RPC can be asked for a block one
+ * of its backends has not seen yet, failing a listing that otherwise works. This
+ * matches `resolvePlacement`, which also reads unpinned and cross-checks instead.
  *
  * ## Filtered view (excludes / minWeights) — ADR-0011 / contracts ADR-0054
  *
  * When `opts.excludes` is non-empty the listing routes to the ON-CHAIN
  * `EFSFileView.getDirectoryPageFiltered(parentAnchor, anchorSchema, attesters,
  * excludeTagDefs, minWeights, cursor, maxItems)` — the filter is evaluated entirely
- * on-chain (NOT a client-side overlay), so there is no per-entry tag-read fan-out
- * and no N+1: it is the same single `readContract` per page as the unfiltered path.
+ * on-chain (NOT a client-side overlay), so there is no per-entry tag-read fan-out:
+ * the page itself is the same single `readContract` as the unfiltered path, plus the
+ * same concurrent per-file DATA resolution (see DirEntry mapping above).
  * The contract evaluates each entry against the `(excludeTagDefs[k], minWeights[k])`
  * pairs as a **union over the viewed lenses AND over the pairs** (a sibling is hidden
  * if ANY viewed lens tagged it — or, for a file, tagged any DATA a lens placed there —
@@ -78,6 +102,7 @@ import {
   resolveAttesters,
 } from './context.js'
 import { InvalidDirectoryQuery, reconcileMinWeights, validateDirectoryQuery } from './directory.js'
+import { readWinningPlacement } from './file.js'
 import { ParentNotFoundError, type ResolvePublicClient, resolvePathToAnchor } from './resolve.js'
 
 /** Default per-page window when the caller passes no `limit`. */
@@ -149,10 +174,42 @@ function toDirEntry(item: FileSystemItem): DirEntry {
   } catch {
     // non-canonical foreign data — keep the on-chain form
   }
-  if (item.isFolder) {
-    return { name, kind: 'dir', anchorUID: item.uid as AnchorUID }
+  // `item.uid` is the CHILD ANCHOR for both kinds (EFSFileView._buildFileSystemItems).
+  const anchorUID = item.uid as AnchorUID
+  return item.isFolder ? { name, kind: 'dir', anchorUID } : { name, kind: 'file', anchorUID }
+}
+
+/** The most per-file `getFilesAtPath` reads one page keeps in flight. A page's `limit`
+ * is uncapped, so firing every lookup at once could burst hundreds of `eth_call`s at a
+ * non-batching client (rate-limit 429s fail the whole page); chunks of this size keep
+ * the burst bounded while each chunk still lands in one tick for multicall folding. */
+export const FILE_RESOLVE_CONCURRENCY = 16
+
+/** Map one page of raw items to {@link DirEntry}s, resolving every FILE entry's
+ * winning DATA under the listing's lens (see the module note). The per-file reads run
+ * in concurrent chunks of {@link FILE_RESOLVE_CONCURRENCY}. A read failure propagates
+ * (never degraded to a missing `dataUID`, which would look like a genuine "nothing
+ * placed here"). */
+async function toDirEntries(
+  ctx: ReadContext,
+  attesters: readonly Address[],
+  rawItems: readonly FileSystemItem[],
+): Promise<DirEntry[]> {
+  const entries = rawItems.filter((it) => it.uid !== ZERO_UID).map(toDirEntry)
+  const out: DirEntry[] = []
+  for (let i = 0; i < entries.length; i += FILE_RESOLVE_CONCURRENCY) {
+    const chunk = entries.slice(i, i + FILE_RESOLVE_CONCURRENCY)
+    out.push(
+      ...(await Promise.all(
+        chunk.map(async (entry): Promise<DirEntry> => {
+          if (entry.kind !== 'file') return entry
+          const winner = await readWinningPlacement(ctx, entry.anchorUID, attesters)
+          return winner !== undefined ? { ...entry, dataUID: winner.uid as DataUID } : entry
+        }),
+      )),
+    )
   }
-  return { name, kind: 'file', dataUID: item.uid as DataUID }
+  return out
 }
 
 /** Parse an opaque string cursor into the on-chain `uint256` start index
@@ -205,7 +262,7 @@ async function readUnfilteredPage(
       args: [parentAnchor, attesters, start, BigInt(pageSize)],
     },
   )
-  const items = rawItems.filter((it) => it.uid !== ZERO_UID).map(toDirEntry)
+  const items = await toDirEntries(ctx, attesters, rawItems)
   // The contract returns 0 for "no more entries"; surface that as no cursor.
   const cursor = nextCursor > 0n ? nextCursor.toString() : undefined
   return cursor !== undefined ? { items, cursor } : { items }
@@ -254,7 +311,7 @@ async function readFilteredPage(
       BigInt(maxItems),
     ],
   })
-  const items = page.items.filter((it) => it.uid !== ZERO_UID).map(toDirEntry)
+  const items = await toDirEntries(ctx, attesters, page.items)
   // Empty bytes (`0x`) is the exhausted sentinel; any other cursor means keep paging,
   // EVEN IF `items` is empty (phase-1 budget) — empty != end-of-list (ADR-0011).
   const next = page.nextCursor !== EMPTY_BYTES_CURSOR ? page.nextCursor : undefined
