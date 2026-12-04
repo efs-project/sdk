@@ -81,10 +81,10 @@ The SDK never emits a bare `'verified'` that an attacker's lens could satisfy.
   are unique, so a size disagreement is a claim defect no other mirror can fix.
 - **A bad gateway entry costs only that gateway.** Every gateway list
   (`ipfsGateways`, `arweaveGateways`, `swarmGateways`) builds its URL by setting the
-  path on the gateway's own origin, so a base path can never move the request to
-  another host. An `ipfsGateways`/`arweaveGateways` entry that is not an http(s) URL,
-  or whose base path starts with `//`, is skipped with an attempt naming it by position
-  (`ipfsGateways[1] skipped: …`) and the other gateways are still tried.
+  path on the gateway's own origin; trailing slashes are trimmed. An
+  `ipfsGateways`/`arweaveGateways` entry that is not an http(s) URL, or whose base path
+  starts with `//`, is one recorded attempt naming it by position
+  (`ipfsGateways[1]: the entry …`) and the other gateways are still tried.
   (`swarmGateways` is validated up front instead, see Swarm below.)
 - **No transport trust:** ignore the HTTP `Content-Type`; use the lens-resolved
   `contentType` PROPERTY only. A CID is a *locator*, never a verification input in
@@ -114,9 +114,10 @@ const bytes = await efs.fs.readBytes('/docs/readme.txt', {
   are third parties that see what you read and from where.
 - Gateway URLs may carry a base path (`https://gw.example/bee`); credentials, a query, a
   fragment or a base path starting with `//` (or `\`) are refused before any request, as
-  `InvalidArgument`. A base path may hold a secret, so attempt records and errors show a
-  gateway (of any list) as its origin, `/…` and the content part
-  (`https://gw.example/…/bzz/<ref>/`). A local node over `http://localhost:1633` needs
+  `InvalidArgument`. A base path may hold a secret, so attempt records and error
+  messages show a gateway (of any list) as its origin, `/…` and the content part
+  (`https://gw.example/…/bzz/<ref>/`); `urlUsed` on a successful read is still the full
+  URL you configured. A local node over `http://localhost:1633` needs
   `allowInsecureHttp` and `allowPrivateHosts`.
 - `transports` restricts **and** orders the mirrors tried: `transports: ['bzz']` (or
   `['swarm']`) reads ONLY Swarm mirrors. To prefer Swarm without dropping the others,

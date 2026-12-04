@@ -167,6 +167,16 @@ export function parseBzzLocator(uri: string): BzzLocator | undefined {
   return { ref: match[1] as string, path }
 }
 
+/** Why a base path starting with `//` (or `\`, which parses as `/`) is refused. */
+const REHOSTING_BASE_PATH =
+  'has a base path starting with // or \\, which a URL resolver reads as another host'
+
+/** A gateway's base path with every trailing slash removed: `/api//` → `/api`, and a
+ * root (`/`, `//`) → the empty string. */
+function gatewayBasePath(url: URL): string {
+  return url.pathname.replace(/\/+$/, '')
+}
+
 /**
  * Validate one `swarmGateways` entry and return it parsed: an `http(s)` URL with
  * an optional base path, and no credentials, query or fragment. Plaintext `http:`
@@ -192,10 +202,8 @@ export function parseSwarmGateway(value: unknown): URL {
   if (url.search !== '' || url.hash !== '' || /[?#]/.test(value)) {
     throw new TypeError('swarmGateways: an entry contains a query or fragment')
   }
-  if (url.pathname.startsWith('//')) {
-    throw new TypeError(
-      'swarmGateways: an entry has a base path starting with // or \\, which a URL resolver reads as another host',
-    )
+  if (gatewayBasePath(url).startsWith('//')) {
+    throw new TypeError(`swarmGateways: an entry ${REHOSTING_BASE_PATH}`)
   }
   return url
 }
@@ -260,23 +268,53 @@ export type ResolvedTransport = {
    * (no HTTP resolution path here).
    */
   httpUrls(opts?: ResolveOptions): URL[]
-  /**
-   * The same candidates, one per gateway in order, without letting one bad gateway
-   * stop the rest: each is the URL to fetch, or the reason that gateway was skipped
-   * (`httpUrls` throws on the first such gateway instead). `label` is the log-safe
-   * form for attempt records. Throws only for a problem of the mirror itself.
-   */
-  candidates(opts?: ResolveOptions): GatewayCandidate[]
   /** Decoded inline bytes, present only for `data:` URIs. */
   inline?: InlineData
 }
 
-/** One candidate of {@link ResolvedTransport.candidates}: a URL to fetch with its
- * log-safe `label` (a gateway's base path elided, as `https://gw.example/…/bzz/…`),
- * or the `error` that skipped one gateway. */
+/** Internal (not exported from the package): one candidate of
+ * {@link transportCandidates}, a URL to fetch with its log-safe `label` (a gateway's
+ * base path elided, as `https://gw.example/…/bzz/…`) and that `base` path, or the
+ * `error` that refused one gateway. */
 export type GatewayCandidate =
-  | { url: URL; label: string; error?: undefined }
-  | { url?: undefined; label: string; error: string }
+  | { url: URL; label: string; base: string; error?: undefined }
+  | { url?: undefined; label: string; base?: undefined; error: string }
+
+/** Per-gateway candidates of the transports built here (see {@link transportCandidates}). */
+const CANDIDATES = new WeakMap<ResolvedTransport, (opts?: ResolveOptions) => GatewayCandidate[]>()
+
+/**
+ * Internal to the fetch engine: the candidates of `resolved`, one per gateway in
+ * order, without letting one bad gateway stop the rest. Each is the URL to fetch, or
+ * the reason that gateway was refused (`httpUrls` throws at the first such gateway
+ * instead). Throws only for a problem of the mirror itself. A transport built
+ * elsewhere falls back to its `httpUrls`.
+ */
+export function transportCandidates(
+  resolved: ResolvedTransport,
+  opts?: ResolveOptions,
+): GatewayCandidate[] {
+  const own = CANDIDATES.get(resolved)
+  if (own) return own(opts)
+  return resolved.httpUrls(opts).map((url) => ({ url, label: summarizeUri(url.href), base: '' }))
+}
+
+/** A gateway-backed transport: `httpUrls` is all-or-nothing over its candidates. */
+function withCandidates(
+  transport: Omit<ResolvedTransport, 'httpUrls'>,
+  candidates: (opts?: ResolveOptions) => GatewayCandidate[],
+): ResolvedTransport {
+  const resolved: ResolvedTransport = {
+    ...transport,
+    httpUrls: (opts) =>
+      candidates(opts).map((candidate) => {
+        if (candidate.url === undefined) throw new TypeError(candidate.error)
+        return candidate.url
+      }),
+  }
+  CANDIDATES.set(resolved, candidates)
+  return resolved
+}
 
 /** Thrown when a transport is recognized but cannot be resolved to HTTP URLs
  * in this layer (the clear seam for `web3://`). */
@@ -390,19 +428,17 @@ function buildGatewayUrl(
   try {
     gw = new URL(gateway)
   } catch {
-    throw new GatewayRefused('not a valid URL')
+    throw new GatewayRefused('is not a valid URL')
   }
   if (gw.protocol !== 'https:' && gw.protocol !== 'http:') {
-    throw new GatewayRefused('not an http(s) URL')
+    throw new GatewayRefused('is not an http(s) URL')
   }
-  if (gw.pathname.startsWith('//')) {
-    throw new GatewayRefused(
-      'its base path starts with // or \\, which a URL resolver reads as another host',
-    )
-  }
+  // Every trailing slash goes (`https://gw.example//` is the root, `/api//` is `/api`),
+  // as the old string-trim-then-resolve build effectively did.
+  const base = gatewayBasePath(gw)
+  if (base.startsWith('//')) throw new GatewayRefused(REHOSTING_BASE_PATH)
   // Credentials, query and fragment of the gateway entry are not carried over
   // (fetch refuses credentials; the mirror's own query, if any, is kept below).
-  const base = gw.pathname.endsWith('/') ? gw.pathname.slice(0, -1) : gw.pathname
   const nsPath = `${base}/${nsSegments}`
   const u = new URL(gw.origin)
   const cut = subpath.search(/[?#]/)
@@ -456,25 +492,17 @@ function gatewayCandidates(
 ): GatewayCandidate[] {
   return gateways.map((gateway, i): GatewayCandidate => {
     try {
-      if (typeof gateway !== 'string') throw new GatewayRefused('not a URL string')
+      if (typeof gateway !== 'string') throw new GatewayRefused('is not a URL string')
       const { url, base } = build(gateway)
-      return { url, label: gatewayLabel(url, base) }
+      return { url, label: gatewayLabel(url, base), base }
     } catch (err) {
       if (!(err instanceof GatewayRefused)) throw err
       const position = `${option}[${i}]`
       return {
         label: refusedGatewayLabel(gateway, position),
-        error: `${position} skipped: ${err.message}`,
+        error: `${position}: the entry ${err.message}`,
       }
     }
-  })
-}
-
-/** `httpUrls` from `candidates`: the URLs, or a throw at the first skipped gateway. */
-function urlsOf(candidates: GatewayCandidate[]): URL[] {
-  return candidates.map((candidate) => {
-    if (candidate.url === undefined) throw new TypeError(candidate.error)
-    return candidate.url
   })
 }
 
@@ -539,7 +567,6 @@ export function resolveTransport(
         scheme: TRANSPORT.https,
         uri,
         httpUrls: () => [new URL(parsed.href)],
-        candidates: () => [{ url: new URL(parsed.href), label: summarizeUri(parsed.href) }],
       }
     }
 
@@ -571,17 +598,12 @@ export function resolveTransport(
             parsed = parseSwarmGateway(gateway)
           } catch (err) {
             throw new GatewayRefused(
-              (err as Error).message.replace(/^swarmGateways: (an entry )?/, ''),
+              (err as Error).message.replace(/^swarmGateways: an entry /, ''),
             )
           }
           return buildGatewayUrl(parsed.href, `bzz/${locator.ref}`, `/${locator.path}`, uri)
         })
-      return {
-        scheme: TRANSPORT.bzz,
-        uri,
-        httpUrls: (opts) => urlsOf(candidates(opts)),
-        candidates,
-      }
+      return withCandidates({ scheme: TRANSPORT.bzz, uri }, candidates)
     }
 
     case 'ar':
@@ -601,7 +623,6 @@ export function resolveTransport(
         scheme: TRANSPORT.magnet,
         uri,
         httpUrls: () => [],
-        candidates: () => [],
       }
 
     case 'web3': {
@@ -619,7 +640,6 @@ export function resolveTransport(
         scheme: TRANSPORT.web3,
         uri,
         httpUrls: notImplemented,
-        candidates: notImplemented,
       }
     }
 
@@ -963,12 +983,7 @@ function resolveIpfs(uri: string): ResolvedTransport {
       }
       return built
     })
-  return {
-    scheme: TRANSPORT.ipfs,
-    uri,
-    httpUrls: (opts) => urlsOf(candidates(opts)),
-    candidates,
-  }
+  return withCandidates({ scheme: TRANSPORT.ipfs, uri }, candidates)
 }
 
 /** `ar://<txid>[/<path>]` to arweave gateway URLs. */
@@ -1005,12 +1020,7 @@ function resolveArweave(uri: string): ResolvedTransport {
     gatewayCandidates('arweaveGateways', opts?.arweaveGateways ?? DEFAULT_ARWEAVE_GATEWAYS, (g) =>
       buildGatewayUrl(g, txid, subpath, uri),
     )
-  return {
-    scheme: TRANSPORT.arweave,
-    uri,
-    httpUrls: (opts) => urlsOf(candidates(opts)),
-    candidates,
-  }
+  return withCandidates({ scheme: TRANSPORT.arweave, uri }, candidates)
 }
 
 /**
@@ -1088,7 +1098,6 @@ function resolveData(uri: string, maxBytes?: number): ResolvedTransport {
     scheme: TRANSPORT.data,
     uri,
     httpUrls: () => [],
-    candidates: () => [],
     ...(contentType !== undefined ? { inline: { contentType, bytes } } : { inline: { bytes } }),
   }
 }

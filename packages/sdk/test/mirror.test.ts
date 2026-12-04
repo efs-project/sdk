@@ -12,7 +12,12 @@ import {
   resolveTransport,
   summarizeUri,
 } from '../src/mirror/index.js'
-import { containsSwarmKey, validateSwarmGateways } from '../src/mirror/transport.js'
+import {
+  type ResolvedTransport,
+  containsSwarmKey,
+  transportCandidates,
+  validateSwarmGateways,
+} from '../src/mirror/transport.js'
 import { validateMirrorUri } from '../src/writes/edge.js'
 
 const enc = (s: string) => new TextEncoder().encode(s)
@@ -262,7 +267,7 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
         expect(second.attempts).toEqual([
           expect.objectContaining({
             url: bad.startsWith('https:') ? 'https://gw.example/…' : `${option}[0]`,
-            reason: expect.stringMatching(new RegExp(`^${option}\\[0\\] skipped: `)),
+            reason: expect.stringMatching(new RegExp(`^${option}\\[0\\]: the entry `)),
           }),
         ])
         expect(called).toEqual([`https://good.example${path}`, `https://good.example${path}`])
@@ -271,7 +276,7 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
           (e: Error) => e,
         )
         expect(err).toBeInstanceOf(AllMirrorsFailedError)
-        expect(String(err)).toContain(`${option}[0] skipped:`)
+        expect(String(err)).toContain(`${option}[0]: the entry`)
         expect(String(err)).not.toContain('unsupported mirror URI')
         expect(called).toHaveLength(2)
       }
@@ -282,15 +287,19 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
     const resolved = resolveTransport(`bzz://${REF}/`)
     for (const bad of ['https://gw.example//bee', 'https://gw.example/\\bee']) {
       expect(() => validateSwarmGateways([bad])).toThrow(/base path starting with \/\//)
-      const candidates = resolved.candidates({ swarmGateways: ['https://good.example', bad] })
+      const candidates = transportCandidates(resolved, {
+        swarmGateways: ['https://good.example', bad],
+      })
       expect(candidates[0]?.url?.href).toBe(`https://good.example/bzz/${REF}/`)
       expect(candidates[1]).toEqual({
         label: 'https://gw.example/…',
-        error: expect.stringMatching(/^swarmGateways\[1\] skipped: .*base path/),
+        error: expect.stringMatching(
+          /^swarmGateways\[1\]: the entry has a base path starting with \/\//,
+        ),
       })
       // httpUrls keeps its all-or-nothing contract, naming the gateway, not the mirror.
       expect(() => resolved.httpUrls({ swarmGateways: ['https://good.example', bad] })).toThrow(
-        /swarmGateways\[1\] skipped/,
+        /^swarmGateways\[1\]: the entry has a base path/,
       )
     }
   })
@@ -330,6 +339,22 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
         ])
         expect(String(err)).toContain('https://bee.example/…')
       }
+      // A redirect hop (IPFS/Arweave follow same-origin ones; Bee refuses them) that a
+      // fetch quotes, or a bad Location, still never shows the base path.
+      if (option !== 'swarmGateways') {
+        for (const location of ['https://bee.example/sk_SECRET123/hop2', 'http://[/sk_SECRET123']) {
+          const err = (await fetchVerified([mirror], hashContent(enc('ok')), {
+            [option]: ['https://bee.example/sk_SECRET123/'],
+            fetchImpl: (async (url: string) => {
+              if (url.includes('hop2')) throw new Error(`connect failed for ${url}`)
+              return new Response(null, { status: 302, headers: { location } })
+            }) as typeof fetch,
+          }).catch((e: Error) => e)) as AllMirrorsFailedError
+          expect(err).toBeInstanceOf(AllMirrorsFailedError)
+          expect(String(err)).not.toContain('sk_SECRET123')
+          expect(String(err)).toMatch(location.includes('hop2') ? /hop2/ : /invalid redirect/)
+        }
+      }
       // A mismatch attempt (recorded before a later gateway verifies) is elided too.
       const out = await fetchVerified([mirror], hashContent(enc('ok')), {
         [option]: ['https://bee.example/sk_SECRET123', 'https://plain.example'],
@@ -344,6 +369,39 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
         }),
       ])
     }
+  })
+
+  it('trims every trailing slash of a gateway, building the same URLs as before', () => {
+    const urls = (mirror: string, opts: Parameters<ResolvedTransport['httpUrls']>[0]) =>
+      resolveTransport(mirror)
+        .httpUrls(opts)
+        .map((u) => u.href)
+    const gateways = ['https://gw.example//', 'https://gw.example/api//']
+    expect(() => validateSwarmGateways(gateways)).not.toThrow()
+    expect(urls(`bzz://${REF}/`, { swarmGateways: gateways })).toEqual([
+      `https://gw.example/bzz/${REF}/`,
+      `https://gw.example/api/bzz/${REF}/`,
+    ])
+    expect(urls('ipfs://bafytest/a', { ipfsGateways: gateways })).toEqual([
+      'https://gw.example/ipfs/bafytest/a',
+      'https://gw.example/api/ipfs/bafytest/a',
+    ])
+    const txid = `${'a'.repeat(42)}A`
+    expect(urls(`ar://${txid}`, { arweaveGateways: gateways })).toEqual([
+      `https://gw.example/${txid}`,
+      `https://gw.example/api/${txid}`,
+    ])
+  })
+
+  it('a ResolvedTransport built by the caller still type-checks and resolves', () => {
+    const own: ResolvedTransport = {
+      scheme: 'https',
+      uri: 'https://cdn.example/a',
+      httpUrls: () => [new URL('https://cdn.example/a')],
+    }
+    expect(transportCandidates(own)).toEqual([
+      { url: new URL('https://cdn.example/a'), label: 'https://cdn.example/a', base: '' },
+    ])
   })
 
   it('builds the gateway URL on the gateway host, keeping a mirror query', () => {

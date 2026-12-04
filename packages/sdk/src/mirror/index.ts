@@ -20,7 +20,6 @@ export {
   UnsupportedUriError,
   type ResolveOptions,
   type ResolvedTransport,
-  type GatewayCandidate,
   type InlineData,
 } from './transport.js'
 

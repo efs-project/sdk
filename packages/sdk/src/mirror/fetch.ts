@@ -30,6 +30,7 @@ import {
   TRANSPORT,
   resolveTransport,
   summarizeUri,
+  transportCandidates,
   transportKeyForScheme,
   uriScheme,
   validateSwarmGateways,
@@ -543,7 +544,7 @@ export async function fetchVerified(
     // is a skipped candidate: it costs that gateway, never the other gateways.
     let candidates: GatewayCandidate[]
     try {
-      candidates = resolved.candidates(opts)
+      candidates = transportCandidates(resolved, opts)
     } catch (err) {
       attempts.push({ uri: safeUri, scheme: resolved.scheme, reason: errMsg(err) })
       continue
@@ -561,7 +562,7 @@ export async function fetchVerified(
     }
 
     for (const candidate of candidates) {
-      const { url, label } = candidate
+      const { url, label, base } = candidate
       if (url === undefined) {
         attempts.push({
           uri: safeUri,
@@ -624,9 +625,10 @@ export async function fetchVerified(
           uri: safeUri,
           url: label,
           scheme: resolved.scheme,
-          // A fetch implementation may quote the URL it was given: keep the
-          // gateway's base path (possibly a secret) out of the reason too.
-          reason: errMsg(err).split(url.href).join(label),
+          // A fetch implementation may quote the URL it was given, at any redirect
+          // hop, and a bad redirect Location is quoted too: keep the gateway's base
+          // path (possibly a secret) out of the reason.
+          reason: elideBasePath(errMsg(err), url, label, base),
         })
         // Sequential failover - try the next gateway / mirror.
       }
@@ -641,6 +643,24 @@ export async function fetchVerified(
   // (status `mismatch`) so forensic callers can inspect them; strict reads throw.
   if (firstMismatch) return firstMismatch
   throw new AllMirrorsFailedError(attempts)
+}
+
+/**
+ * Remove a gateway's base path from an error reason: the first-hop URL becomes its
+ * label, and the base path (as served and percent-decoded) becomes `/…` wherever else
+ * it appears, e.g. in a later hop's URL or a quoted redirect Location.
+ */
+function elideBasePath(reason: string, url: URL, label: string, base: string): string {
+  let out = reason.split(url.href).join(label)
+  if (base === '') return out
+  const forms = [base]
+  try {
+    forms.push(decodeURIComponent(base))
+  } catch {
+    // A malformed escape: the served form alone.
+  }
+  for (const form of forms.sort((a, b) => b.length - a.length)) out = out.split(form).join('/…')
+  return out
 }
 
 function errMsg(err: unknown): string {
