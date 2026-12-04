@@ -24,6 +24,11 @@ import {
   WriteUidsUnknownError,
   submitWriteTier1,
 } from '../src/writes/submit.js'
+import {
+  AMBIGUOUS_SEND_ERRORS,
+  REVERT_SEND_ERRORS,
+  viemSendError,
+} from './helpers/wallet-send-errors.js'
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -154,6 +159,8 @@ interface MockChainOptions {
   transportErrorOnCall?: number
   /** Layer at which `writeContract` fails with an AMBIGUOUS JSON-RPC error. */
   rpcErrorOnCall?: number
+  /** Layer at which `writeContract` throws exactly `error` (e.g. a real viem-wrapped send error). */
+  sendErrorOnCall?: { call: number; error: unknown }
   /** Layer (1-based call index) whose receipt reports `status: 'reverted'`. */
   receiptRevertOnCall?: number
   /** Layer (1-based call index) whose `waitForTransactionReceipt` THROWS (the tx was
@@ -217,6 +224,7 @@ function makeMockChain(opts: MockChainOptions = {}) {
       if (opts.transportErrorOnCall === thisCall) {
         throw new Error('fetch failed: socket hang up') // NO code anywhere — pure transport loss
       }
+      if (opts.sendErrorOnCall?.call === thisCall) throw opts.sendErrorOnCall.error
       if (opts.rpcErrorOnCall === thisCall) {
         // The node ANSWERED — but 'already known' means the tx is already in
         // the mempool and may mine (r3741791441): NOT a never-sent proof.
@@ -1248,5 +1256,48 @@ describe('submitWriteTier1 — partial-write boundary: three distinct failure mo
     // Layers 1 + 2 landed (2 + 7 = 9 refs) — prior-layer refs preserved.
     expect(we.landed.size).toBe(9)
     expect(String(we.message)).toMatch(/mined and reverted/)
+  })
+})
+
+describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-send risk)', () => {
+  // The submitter half of the matrix in errors.test.ts: each wallet shape goes
+  // through viem's real writeContract wrapping, then into the layered submitter.
+  const contentTypeSlot = { name: 'contentType', forSchema: SCHEMAS.property, uid: uid(0x6a11) }
+  for (const [label, shape] of AMBIGUOUS_SEND_ERRORS) {
+    it(`${label} → WriteSendUnknownError, never WriteNotSentError, no resend`, async () => {
+      const plan = buildFileWriteGraph(bytesInput)
+      const error = await viemSendError(shape)
+      // A rival also claims a planned slot as call 2 arrives, so `slotRaceExplains`
+      // WOULD explain a refusal: the resend branch must still not fire for an
+      // ambiguous send (the first tx may be in the mempool and mine).
+      const { ctx, sent } = makeMockChain({
+        slotRace: { call: 2, slot: contentTypeSlot, as: 'reverted' },
+        sendErrorOnCall: { call: 2, error },
+      })
+      const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(WriteSendUnknownError)
+      expect(err).not.toBeInstanceOf(WriteNotSentError)
+      expect((err as WriteSendUnknownError).layer).toBe(2)
+      expect(sent).toHaveLength(1) // layer 1 only; layer 2 never re-sent
+    })
+  }
+
+  for (const [label, shape] of REVERT_SEND_ERRORS) {
+    it(`control: ${label} → WriteNotSentError (a definite refusal)`, async () => {
+      const plan = buildFileWriteGraph(bytesInput)
+      const { ctx } = makeMockChain({
+        sendErrorOnCall: { call: 2, error: await viemSendError(shape) },
+      })
+      const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(WriteNotSentError)
+    })
+  }
+
+  it('control: a user rejection (4001) → WriteNotSentError', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const error = await viemSendError({ code: 4001, message: 'User rejected the request.' })
+    const { ctx } = makeMockChain({ sendErrorOnCall: { call: 2, error } })
+    const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
   })
 })

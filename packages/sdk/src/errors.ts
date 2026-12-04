@@ -611,7 +611,9 @@ const DEFINITE_SEND_REFUSALS: ReadonlySet<string> = new Set([
   'Unauthorized', // 4100 — the method is not authorized for this account
   'UnsupportedMethod', // 4200 — the provider does not implement the method
   'Disconnected', // 4900/4901 — the provider is not connected to a chain
-  // A DECODED contract revert: the node simulated and rejected it.
+  // A DECODED contract revert: the node simulated and rejected it. Only with
+  // real revert evidence — a bare `-32603` that viem dressed up as a revert
+  // classifies as `RpcError` (see `internalErrorWithoutRevert`).
   'ContractReverted',
   // Our OWN pre-send guards — the send never happened at all.
   'WrongChain',
@@ -661,6 +663,61 @@ function numericCode(err: unknown): number | undefined {
     cur = (cur as { cause?: unknown }).cause
   }
   return undefined
+}
+
+const EXECUTION_REVERTED_CODE = 3
+const INTERNAL_RPC_ERROR_CODE = -32603
+const EXECUTION_REVERTED_TEXT = /execution reverted/i
+
+/**
+ * `undefined` when `revert` carries real revert evidence; otherwise (viem built
+ * it from a `-32603` with no revert data) the RpcError headline to use instead.
+ *
+ * Evidence is: revert data (`raw` beyond `0x`, or a decoded error), an
+ * `EXECUTION_REVERTED` (`3`) code anywhere in the cause chain or a wrapped
+ * `data` object, or a node message saying `execution reverted`. A revert error
+ * with NO `-32603` in its chain (a code-3 bare revert, or one built directly)
+ * is left alone — only the -32603 synthesis is demoted.
+ */
+function internalErrorWithoutRevert(revert: ContractFunctionRevertedError): string | undefined {
+  if ((revert.raw !== undefined && revert.raw !== '0x') || revert.data !== undefined) {
+    return undefined
+  }
+  const isRevertText = (v: unknown): boolean =>
+    typeof v === 'string' && EXECUTION_REVERTED_TEXT.test(v)
+  let nodeMessage: string | undefined
+  let rawMessage: string | undefined
+  let sawInternal = false
+  const seen = new Set<unknown>()
+  let cur: unknown = revert.cause
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur)
+    const e = cur as { code?: unknown; data?: unknown; details?: unknown; message?: unknown }
+    if (e.code === EXECUTION_REVERTED_CODE) return undefined
+    if (e.code === INTERNAL_RPC_ERROR_CODE) sawInternal = true
+    // BaseError `message` embeds request args; read only `details` there.
+    if (isRevertText(cur instanceof BaseError ? e.details : e.message)) return undefined
+    if (e.data != null && typeof e.data === 'object') {
+      // The wrapped node error: MetaMask puts it at `data`, `data.originalError`
+      // or `data.cause` depending on version.
+      const data = e.data as { originalError?: unknown; cause?: unknown }
+      for (const inner of [data, data.originalError, data.cause]) {
+        if (inner == null || typeof inner !== 'object') continue
+        const { code, message } = inner as { code?: unknown; message?: unknown }
+        if (code === EXECUTION_REVERTED_CODE || isRevertText(message)) return undefined
+        if (typeof message === 'string' && message.length > 0) nodeMessage ??= message
+      }
+    }
+    if (!(cur instanceof BaseError) && typeof e.message === 'string' && e.message.length > 0) {
+      rawMessage ??= e.message
+    }
+    cur = (cur as { cause?: unknown }).cause
+  }
+  if (!sawInternal) return undefined
+  const detail = nodeMessage ?? rawMessage
+  return detail !== undefined
+    ? `Internal JSON-RPC error (code ${INTERNAL_RPC_ERROR_CODE}): ${detail}`
+    : `Internal JSON-RPC error (code ${INTERNAL_RPC_ERROR_CODE}).`
 }
 
 /**
@@ -717,7 +774,15 @@ export function classifyError(err: unknown): EfsError {
   if (err instanceof BaseError) {
     const revert = err.walk((e) => e instanceof ContractFunctionRevertedError)
     if (revert instanceof ContractFunctionRevertedError) {
-      return fromRevert(revert, err)
+      const internal = internalErrorWithoutRevert(revert)
+      if (internal === undefined) return fromRevert(revert, err)
+      // viem SYNTHESIZED this "revert" from a bare `-32603 Internal JSON-RPC
+      // error` (its getContractError treats any -32603 with a message as a
+      // revert). MetaMask wraps node send errors this way — e.g. `{ code:
+      // -32603, data: { code: -32000, message: 'already known' } }` — and the tx
+      // may already be in the mempool. Without revert evidence it is an RPC
+      // error, NOT a decoded revert, so it must not read as a definite refusal.
+      return new RpcError(internal, err)
     }
   }
 
