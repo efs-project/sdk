@@ -167,10 +167,13 @@ export class WalletRequired extends EfsError {
 /** A read needs a lens but none was given and no wallet is connected. */
 export class LensRequired extends EfsError {
   override name = 'LensRequired'
-  constructor() {
-    super('No lens given and no wallet connected — a read needs an attester to resolve against.', {
-      code: 'LensRequired',
-    })
+  /** `message` names the verb when a namespace read throws it (e.g. `efs.mirrors.list`). */
+  constructor(message?: string) {
+    super(
+      message ??
+        'No lens given and no wallet connected — a read needs an attester to resolve against.',
+      { code: 'LensRequired' },
+    )
   }
 }
 

@@ -24,6 +24,8 @@ import type { Address, Hex } from 'viem'
 import { edgeResolverAbi } from '../chain/abi/edgeResolver.js'
 import type { EfsDeployment } from '../chain/deployments.js'
 import { EfsError } from '../errors.js'
+import { graphLensAttesters } from '../lenses/input.js'
+import type { Lens } from '../lenses/resolve.js'
 import { read } from '../reads/context.js'
 import type { ReadPublicClient } from '../reads/context.js'
 import { type ResolvePublicClient, resolvePathToAnchor } from '../reads/resolve.js'
@@ -41,8 +43,9 @@ export interface TagAddOptions {
 /** Options for the TAG read verbs (lens-scoped). */
 export interface TagListOptions {
   /** The attester(s) whose TAGs to read. A single `Address` (the common case) or an
-   * ordered list. Defaults to the connected attester. */
-  lens?: Address | readonly Address[]
+   * ordered list, or a {@link Lens} (`lens()`, `identity()`), as `fs.*` take. Defaults to
+   * the connected attester. */
+  lens?: Lens | Address | readonly Address[]
   /** The target attestation's own schema UID — the slot's `targetSchema`
    * (`_activeByAAS[definition][attester][targetSchema]`, set in `onAttest` from the
    * target's schema). Defaults to the ANCHOR schema (the common case: the target is
@@ -132,18 +135,6 @@ export interface TagsNsDeps {
 
 /** Construct the `efs.graph.tags` namespace bound to a client's deps. */
 export function makeTagsNs(deps: TagsNsDeps): TagsNs {
-  const lensList = (lens: TagListOptions['lens']): readonly Address[] => {
-    if (lens === undefined) {
-      const me = deps.attester()
-      if (me === undefined)
-        throw new EfsError('efs.graph.tags: no lens supplied and no connected attester.', {
-          code: 'LensRequired',
-        })
-      return [me]
-    }
-    return typeof lens === 'string' ? [lens] : lens
-  }
-
   return {
     add: async (target, definition, opts) => {
       const ctx = deps.submitContext()
@@ -197,12 +188,15 @@ export function makeTagsNs(deps: TagsNsDeps): TagsNs {
       const dep = await (deps.liveDeployment ?? deps.getDeployment)()
       // Guard against a chain switch between resolving `dep` and the reads below (TOCTOU).
       const pc = deps.guardReadClient?.(dep.chainId) ?? deps.publicClient
+      // The lens first: a bad lens fails before the /tags/<name> walk spends any reads.
+      const attesters = await graphLensAttesters('efs.graph.tags.list', opts?.lens, deps.attester, {
+        publicClient: pc as never,
+      })
       const definitionUID = await resolveTagDefinition(
         pc as unknown as ResolvePublicClient,
         dep.contracts.indexer,
         definition,
       )
-      const attesters = lensList(opts?.lens)
       const targetSchema = opts?.targetSchema ?? dep.schemas.anchor
       // One active-weight read per lens attester (independent → multicall coalescing).
       // TAGs are cardinality-N, so there is no first-wins truncation: every attester
