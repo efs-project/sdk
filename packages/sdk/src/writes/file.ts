@@ -424,6 +424,7 @@ export async function writeFileTier1(
       path,
       resolvedSegments,
       decodeName(parentPlan.missingSegments[0] as CanonicalName),
+      { createParentsOptOut: true },
     )
   }
 

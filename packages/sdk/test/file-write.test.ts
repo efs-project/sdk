@@ -860,6 +860,8 @@ describe('writeFileTier1 — createParents (mkdir -p)', () => {
     }).catch((e) => e)
     expect(err).toBeInstanceOf(ParentNotFoundError)
     expect((err as ParentNotFoundError).missingSegment).toBe('photos')
+    // The write message tells the caller how to let the write create the folders.
+    expect((err as Error).message).toMatch(/You passed `createParents: false`/)
   })
 
   it('default (createParents unset) creates the missing folders — does not throw', async () => {

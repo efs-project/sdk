@@ -5,7 +5,7 @@
  * passthrough, and `walk()` for cause-chain traversal.
  */
 
-import { BaseError, ContractFunctionRevertedError } from 'viem'
+import { BaseError, ContractFunctionRevertedError, isHex, size } from 'viem'
 import type { Hex } from 'viem'
 import { easAbi } from './eas/abi.js'
 
@@ -607,11 +607,35 @@ export class RpcError extends EfsError {
 const DEFINITE_SEND_REFUSALS: ReadonlySet<string> = new Set([
   // Wallet/provider REFUSALS (EIP-1193): the request was answered with a
   // refusal, so no transaction entered the mempool.
+  //
+  // viem's sendTransaction retries a failed `eth_sendTransaction` as
+  // `wallet_sendTransaction` when the first error is InvalidInput (-32000,
+  // e.g. 'already known'), InvalidParams, MethodNotFound or
+  // MethodNotSupported, and if the retry fails with anything but
+  // MethodNotFound/MethodNotSupported it throws the RETRY's error — the
+  // original is lost. So an error surfacing from a send may be the answer to
+  // the retry, masking an 'already known' tx that is in the mempool.
+  //
+  // `UserRejected` (4001) stays definite: masking needs a wallet that answers
+  // -32000 to `eth_sendTransaction` and then prompts again for the retry, which
+  // we accept as a theoretical gap. The same retry can surface a REVERT: the
+  // first send answers 'already known', the wallet re-estimates the
+  // `wallet_sendTransaction` retry against pending state, which now reverts,
+  // and viem throws that revert (`ContractReverted`, definite) while the first
+  // tx sits in the mempool. That too needs a wallet that implements
+  // `wallet_sendTransaction`; accepted as the same theoretical gap.
   'UserRejected', // 4001 — the user declined to sign
-  'Unauthorized', // 4100 — the method is not authorized for this account
-  'UnsupportedMethod', // 4200 — the provider does not implement the method
-  'Disconnected', // 4900/4901 — the provider is not connected to a chain
-  // A DECODED contract revert: the node simulated and rejected it.
+  // `Unauthorized` (4100) and `UnsupportedMethod` (4200) are deliberately
+  // ABSENT: they are the natural answers to the `wallet_sendTransaction`
+  // retry, so they cannot prove the first send was refused. The cost: a wallet
+  // that truly lacks the method (or refuses the account) reports
+  // "may have been sent" instead of "not sent".
+  // `Disconnected` (4900/4901) is ABSENT too: a disconnect during a send is
+  // inherently ambiguous — the request may already have reached the node —
+  // independent of viem's retry (which can also surface it).
+  // A DECODED contract revert: the node simulated and rejected it. Only with
+  // real revert evidence — a bare `-32603` that viem dressed up as a revert
+  // classifies as `RpcError` (see `internalErrorWithoutRevert`).
   'ContractReverted',
   // Our OWN pre-send guards — the send never happened at all.
   'WrongChain',
@@ -661,6 +685,92 @@ function numericCode(err: unknown): number | undefined {
     cur = (cur as { cause?: unknown }).cause
   }
   return undefined
+}
+
+const EXECUTION_REVERTED_CODE = 3
+const INTERNAL_RPC_ERROR_CODE = -32603
+// Geth/reth say `execution reverted`; Hardhat/Ganache say `VM Exception while
+// processing transaction: reverted ...` (with `data: '0x'` for a reason-less
+// revert).
+const EXECUTION_REVERTED_TEXT = /execution reverted|VM Exception while processing transaction/i
+
+/** `true` for bytes shaped like ABI revert data: a 4-byte selector followed by
+ * whole 32-byte words. A revert from a contract outside our ABI (decoding
+ * failed) still has this shape; a node error string or a bare 32-byte tx hash
+ * that a wallet put in `data` does not. */
+function isAbiRevertData(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !isHex(raw, { strict: true })) return false
+  const n = size(raw)
+  return n >= 4 && (n - 4) % 32 === 0
+}
+
+/**
+ * `undefined` when `revert` carries real revert evidence; otherwise (viem built
+ * it from a `-32603`, or from data that is not revert data) the RpcError
+ * headline to use instead.
+ *
+ * Evidence is: an ABI-decoded error, `raw` shaped like ABI revert data (see
+ * {@link isAbiRevertData}), an `EXECUTION_REVERTED` (`3`) code anywhere in the
+ * cause chain or a wrapped `data` object, or a node message saying it reverted.
+ * A revert error with NO `-32603` in its chain and no malformed `raw` (a code-3
+ * bare revert, or one built directly) is left alone.
+ *
+ * Malformed `raw` matters on its own: viem's getContractError passes any
+ * string `data` (or `data.data`) through as revert data, so a wallet answering
+ * `{ code: -32603, data: 'already known' }` or with the pending tx's hash
+ * becomes a "revert" — and when decoding that fails viem REPLACES the revert's
+ * cause with the decode error, so the `-32603` is no longer in the chain.
+ */
+function internalErrorWithoutRevert(revert: ContractFunctionRevertedError): string | undefined {
+  if (revert.data !== undefined) return undefined
+  const raw: unknown = revert.raw
+  const hasRaw = raw !== undefined && raw !== '0x'
+  if (hasRaw && isAbiRevertData(raw)) return undefined
+  const malformedRaw = hasRaw
+  const isRevertText = (v: unknown): boolean =>
+    typeof v === 'string' && EXECUTION_REVERTED_TEXT.test(v)
+  let nodeMessage: string | undefined
+  let rawMessage: string | undefined
+  let sawInternal = false
+  const seen = new Set<unknown>()
+  let cur: unknown = revert.cause
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur)
+    const e = cur as { code?: unknown; data?: unknown; details?: unknown; message?: unknown }
+    if (e.code === EXECUTION_REVERTED_CODE) return undefined
+    if (e.code === INTERNAL_RPC_ERROR_CODE) sawInternal = true
+    // BaseError `message` embeds request args; read only `details` there.
+    if (isRevertText(cur instanceof BaseError ? e.details : e.message)) return undefined
+    if (e.data != null && typeof e.data === 'object') {
+      // The wrapped node error: MetaMask puts it at `data`, `data.originalError`
+      // or `data.cause` depending on version.
+      const data = e.data as { originalError?: unknown; cause?: unknown }
+      for (const inner of [data, data.originalError, data.cause]) {
+        if (inner == null || typeof inner !== 'object') continue
+        const { code, message } = inner as { code?: unknown; message?: unknown }
+        if (code === EXECUTION_REVERTED_CODE || isRevertText(message)) return undefined
+        if (typeof message === 'string' && message.length > 0) nodeMessage ??= message
+      }
+    }
+    if (!(cur instanceof BaseError) && typeof e.message === 'string' && e.message.length > 0) {
+      rawMessage ??= e.message
+    }
+    cur = (cur as { cause?: unknown }).cause
+  }
+  if (!sawInternal && !malformedRaw) return undefined
+  // The wallet's own words beat the walk's `rawMessage`: with malformed `raw`
+  // that is often viem's decode failure ('value_.slice is not a function'),
+  // or the -32603 headline repeated.
+  const rawText = !malformedRaw
+    ? undefined
+    : typeof raw === 'string'
+      ? raw.slice(0, 80)
+      : `non-string data (${typeof raw})`
+  const detail = nodeMessage ?? rawText ?? rawMessage
+  const head = sawInternal
+    ? `Internal JSON-RPC error (code ${INTERNAL_RPC_ERROR_CODE})`
+    : 'Node error carrying data that is not revert data'
+  return detail !== undefined ? `${head}: ${detail}` : `${head}.`
 }
 
 /**
@@ -717,7 +827,15 @@ export function classifyError(err: unknown): EfsError {
   if (err instanceof BaseError) {
     const revert = err.walk((e) => e instanceof ContractFunctionRevertedError)
     if (revert instanceof ContractFunctionRevertedError) {
-      return fromRevert(revert, err)
+      const internal = internalErrorWithoutRevert(revert)
+      if (internal === undefined) return fromRevert(revert, err)
+      // viem SYNTHESIZED this "revert" from a bare `-32603 Internal JSON-RPC
+      // error` (its getContractError treats any -32603 with a message as a
+      // revert). MetaMask wraps node send errors this way — e.g. `{ code:
+      // -32603, data: { code: -32000, message: 'already known' } }` — and the tx
+      // may already be in the mempool. Without revert evidence it is an RPC
+      // error, NOT a decoded revert, so it must not read as a definite refusal.
+      return new RpcError(internal, err)
     }
   }
 
