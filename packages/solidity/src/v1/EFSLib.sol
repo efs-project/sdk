@@ -9,6 +9,10 @@ import {
     RevocationRequestData
 } from "@ethereum-attestation-service/eas-contracts/contracts/IEAS.sol";
 import {Attestation} from "@ethereum-attestation-service/eas-contracts/contracts/Common.sol";
+import {
+    ISchemaRegistry,
+    SchemaRecord
+} from "@ethereum-attestation-service/eas-contracts/contracts/ISchemaRegistry.sol";
 
 /// @notice The EFSIndexer WRITE surface the REDIRECT lifecycle needs (SDK ADR-0017):
 ///         `AliasResolver` is write-guards-only — it does NOT populate the EFSIndexer
@@ -41,6 +45,25 @@ interface IEFSIndexerWrite {
         bool reverseOrder,
         bool showRevoked
     ) external view returns (bytes32[] memory);
+
+    /// @notice The anchor named `name` under `parentUID` in bucket `schema` (zero if none) —
+    ///         the placement helpers' `contentHash` proof finds the reserved key-anchor with it
+    ///         (see {EFSLib.MissingContentHash}).
+    function resolveAnchor(bytes32 parentUID, string calldata name, bytes32 schema)
+        external
+        view
+        returns (bytes32);
+}
+
+/// @dev The one EdgeResolver read the placement helpers' `contentHash` proof needs: the
+///      active PROPERTY an attester bound under a key-anchor (cardinality-1 binding PIN).
+///      EFSLib finds the EdgeResolver as the PIN schema's resolver in the EAS schema
+///      registry, so the helpers' signatures do not grow an address parameter.
+interface IEdgeResolverPinRead {
+    function getActivePinTarget(bytes32 definition, address attester, bytes32 targetSchema)
+        external
+        view
+        returns (bytes32);
 }
 
 /// @title EFSLib
@@ -104,6 +127,29 @@ library EFSLib {
     ///         lens-scoped read fails (`AllMirrorsFailedError`). Attest a MIRROR first
     ///         (or write the file via {writeFile}, which emits them inline).
     error NoActiveMirror(bytes32 dataUID, address author);
+
+    /// @notice The placement target has an active mirror but NO `contentHash` PROPERTY bound by
+    ///         the placer. Reads scope BOTH halves of retrieval metadata to the resolving
+    ///         attester, and the default strict reads (`readText` / `readBytes` / `readJson`)
+    ///         throw `MissingContentHash` without one — the placement would confirm and every
+    ///         default read would fail. Bind it first ({setProperty} with `"contentHash"`), or
+    ///         write the file via {writeFile}, which binds it inline. The TypeScript gates ask
+    ///         the same question (`reads/readability.ts`).
+    error MissingContentHash(bytes32 dataUID, address author);
+
+    /// @notice The placer's `contentHash` is not the canonical multibase-base16 multihash
+    ///         (`f1220…` / `f1b20…` + 64 lowercase hex digits, ADR-0016). This gate is STRICTER
+    ///         than the TypeScript reader, which also decodes other multibase spellings: the
+    ///         library's own writes ({setProperty}, {writeFile}) only ever bind the canonical
+    ///         form, so a non-canonical value means a raw EAS write, and the gate fails closed.
+    error MalformedContentHash(bytes32 dataUID, address author, string value);
+
+    /// @notice A symlink's `contentHash` contradicts the DATA author's own claim: same hash
+    ///         function, different digest. At most one can match the bytes, so a strict read
+    ///         under one of them throws `ContentHashMismatch`. Only checked when the placer is
+    ///         not the author ({setRedirect}; {place} and {placeExisting} require placer ==
+    ///         author) and both claims are canonical.
+    error ContradictoryContentHash(bytes32 dataUID, address voucher, address author);
 
     /// @notice The placement DEFINITION is not an ANCHOR attestation. EdgeResolver accepts
     ///         any existing attestation as a PIN definition, but path resolution discovers
@@ -196,6 +242,62 @@ library EFSLib {
         }
         revert NoActiveMirror(dataUID, address(this));
     }
+
+    /// @dev The placement helpers' full READABILITY proof — the Solidity twin of the
+    ///      TypeScript `readabilityGap` (`reads/readability.ts`): an active mirror by
+    ///      `address(this)` ({_requireActiveMirror}), AND a canonical `contentHash` bound by
+    ///      `address(this)`, AND (when the DATA's author is someone else) no contradiction
+    ///      with the author's canonical claim under the same hash function. Like the TypeScript
+    ///      gate it proves presence and well-formedness only, never that a claim matches the
+    ///      bytes.
+    function _requireReadable(
+        IEAS eas,
+        IEFSIndexerWrite indexer,
+        SchemaUIDs memory schemas,
+        bytes32 dataUID,
+        address author
+    ) private view {
+        _requireActiveMirror(indexer, schemas, dataUID);
+        bytes32 keyAnchor = indexer.resolveAnchor(dataUID, "contentHash", schemas.property);
+        IEdgeResolverPinRead edges =
+            IEdgeResolverPinRead(address(eas.getSchemaRegistry().getSchema(schemas.pin).resolver));
+        (bool bound, string memory mine) =
+            _boundValue(eas, edges, keyAnchor, address(this), schemas.property);
+        if (!bound) revert MissingContentHash(dataUID, address(this));
+        if (!_isCanonicalContentHash(bytes(mine))) {
+            revert MalformedContentHash(dataUID, address(this), mine);
+        }
+        if (author == address(this)) return;
+        (bool authorBound, string memory theirs) =
+            _boundValue(eas, edges, keyAnchor, author, schemas.property);
+        if (!authorBound || !_isCanonicalContentHash(bytes(theirs))) return;
+        // Canonical claims: byte 2 names the hash function ('2' sha2-256, 'b' keccak-256), and
+        // two claims under the same function with different digests cannot both be right.
+        if (
+            bytes(theirs)[2] == bytes(mine)[2] && keccak256(bytes(theirs)) != keccak256(bytes(mine))
+        ) {
+            revert ContradictoryContentHash(dataUID, address(this), author);
+        }
+    }
+
+    /// @dev The PROPERTY value `attester` bound under `keyAnchor`: `(false, "")` when the key
+    ///      anchor does not exist or nothing is bound, else `(true, value)`. A bound PROPERTY
+    ///      with empty data is bound to `""` (which then fails the canonical check).
+    function _boundValue(
+        IEAS eas,
+        IEdgeResolverPinRead edges,
+        bytes32 keyAnchor,
+        address attester,
+        bytes32 propertySchema
+    ) private view returns (bool bound, string memory value) {
+        if (keyAnchor == EMPTY_UID) return (bound, value);
+        bytes32 propertyUID = edges.getActivePinTarget(keyAnchor, attester, propertySchema);
+        if (propertyUID == EMPTY_UID) return (bound, value);
+        bytes memory data = eas.getAttestation(propertyUID).data;
+        bound = propertyUID != EMPTY_UID;
+        if (data.length > 0) value = abi.decode(data, (string));
+    }
+
     /// @dev `recipient` is always the zero address for EFS write attestations.
     address internal constant ZERO_RECIPIENT = address(0);
     /// @dev `expirationTime` is always 0 — EFS reads filter on revocation/index state, never on
@@ -494,7 +596,7 @@ library EFSLib {
                 fileName
             );
         }
-        _requireActiveMirror(indexer, schemas, dataUID);
+        _requireReadable(eas, indexer, schemas, dataUID, att.attester);
         fileAnchorUID = existingFileAnchorUID != EMPTY_UID
             ? existingFileAnchorUID
             : _attestAnchor(eas, schemas.anchor, fileName, schemas.data, parentAnchorUID);
@@ -691,7 +793,7 @@ library EFSLib {
         // twin): file resolution can only discover DATA-bucket terminals.
         (, bytes32 anchorFor) = abi.decode(anchorAtt.data, (string, bytes32));
         if (anchorFor != schemas.data) revert NotFileBucketAnchor(anchor, anchorFor);
-        _requireActiveMirror(indexer, schemas, dataUID);
+        _requireReadable(eas, indexer, schemas, dataUID, att.attester);
         pinUID = _attestPin(eas, schemas.pin, anchor, dataUID);
     }
 
@@ -824,7 +926,8 @@ library EFSLib {
     /// @param  eas     The EAS instance to attest against.
     /// @param  indexer The EFSIndexer — the SAME-tx `index(uid)` leg that makes the redirect
     ///                 discoverable (see {IEFSIndexerWrite}; ADR-0017).
-    /// @param  schemas The frozen schema UID set (only `redirect` is used).
+    /// @param  schemas The frozen schema UID set (`redirect`; plus `data`, `mirror`, `property`
+    ///                 and `pin` for the SYMLINK→DATA readability gate).
     /// @param  source  The source UID this redirect points FROM (the edge's `refUID`).
     /// @param  target  The destination UID this redirect points TO (nonzero, != source).
     /// @param  kind    The redirect class (0 = sameAs, 1 = supersededBy, 2 = symlink; ≥ 3 reserved).
@@ -843,13 +946,14 @@ library EFSLib {
         // redirect AUTHOR as the resolved lens, and reads scope retrieval metadata
         // to that address — a symlink pointing DIRECTLY at a DATA whose mirrors
         // live under another attester (or a bare DATA) resolves but can never be
-        // read. Require the author's own active mirror on a DATA target; ANCHOR
-        // targets are unaffected (the walk continues into that anchor's own
-        // placements, whose winners carry their metadata).
+        // read. Require the redirect author's own active mirror AND canonical
+        // contentHash on a DATA target, not contradicting the DATA author's claim
+        // ({_requireReadable}); ANCHOR targets are unaffected (the walk continues
+        // into that anchor's own placements, whose winners carry their metadata).
         if (kind == REDIRECT_KIND_SYMLINK) {
             Attestation memory targetAtt = eas.getAttestation(target);
             if (targetAtt.schema == schemas.data) {
-                _requireActiveMirror(indexer, schemas, target);
+                _requireReadable(eas, indexer, schemas, target, targetAtt.attester);
             }
         }
         redirectUID = eas.attest(

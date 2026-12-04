@@ -120,11 +120,26 @@ contract EFSWritesTest is Test {
         // fixture DATA is "authored by" the consumer (the inlined attester).
         eas.seedAuthor(DATA_UID, address(consumer));
         eas.seedSchema(DATA_UID, schemas.data);
-        indexer.seedActiveMirrors(DATA_UID, 1); // the readability proof passes by default
+        _seedReadable(DATA_UID); // the readability proof passes by default
     }
 
     function _uid(uint256 i) internal pure returns (bytes32) {
         return keccak256(abi.encodePacked("EFS_MOCK_UID", i));
+    }
+
+    /// @dev A canonical sha2-256 contentHash (ADR-0016 form).
+    string constant HASH = "f12209f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+    /// @dev Bind `value` as `who`'s `contentHash` on `data` (key-anchor + binding PIN).
+    function _seedHash(bytes32 data, address who, string memory value) internal {
+        eas.seedBinding(indexer.resolveAnchor(data, "contentHash", schemas.property), who, value);
+    }
+
+    /// @dev The placement readability proof's two halves: an active mirror AND a canonical
+    ///      contentHash, both by the consumer (the inlined attester).
+    function _seedReadable(bytes32 data) internal {
+        indexer.seedActiveMirrors(data, 1);
+        _seedHash(data, address(consumer), HASH);
     }
 
     // ── anchorAt (mkdir) ─────────────────────────────────────────────────────────────────────
@@ -421,6 +436,7 @@ contract EFSWritesTest is Test {
         eas.seedAuthor(newMirror, address(consumer));
         eas.seedSchema(newMirror, schemas.data);
         indexer.seedMirrorAtSlot(newMirror, 700, 650); // only slot #650 is active
+        _seedHash(newMirror, address(consumer), HASH);
         bytes32 a = keccak256("A_NEW");
         eas.seedSchema(a, schemas.anchor);
         eas.seedAnchorSlot(a, keccak256("P"), "f.txt", schemas.data);
@@ -533,11 +549,146 @@ contract EFSWritesTest is Test {
         );
     }
 
+    // ── the contentHash half of the readability proof (TypeScript twin: readabilityGap) ──
+
+    /// @dev A file ANCHOR in the DATA bucket, so place()'s definition gates pass.
+    function _fileAnchor(string memory tag_) internal returns (bytes32 a) {
+        a = keccak256(bytes(tag_));
+        eas.seedSchema(a, schemas.anchor);
+        eas.seedAnchorSlot(a, keccak256("P"), "f.txt", schemas.data);
+    }
+
+    /// @dev A DATA authored by `author` that the consumer mirrors (the mirror half passes).
+    function _mirroredData(string memory tag_, address author) internal returns (bytes32 d) {
+        d = keccak256(bytes(tag_));
+        eas.seedAuthor(d, author);
+        eas.seedSchema(d, schemas.data);
+        indexer.seedActiveMirrors(d, 1);
+    }
+
+    function _symlinkTo(bytes32 target) internal returns (bytes32) {
+        vm.prank(ALICE);
+        return consumer.setRedirect(
+            IEFSIndexerWrite(address(indexer)),
+            schemas,
+            keccak256(abi.encode("SRC", target)),
+            target,
+            EFSLib.REDIRECT_KIND_SYMLINK
+        );
+    }
+
+    /// @notice A mirror alone is not enough: without the placer's contentHash every default
+    ///         strict read throws MissingContentHash, so the placement is refused.
+    function test_Place_RevertsOnMissingContentHash() public {
+        bytes32 d = _mirroredData("MIRROR_NO_HASH", address(consumer));
+        bytes32 a = _fileAnchor("A_NO_HASH");
+        vm.prank(ALICE);
+        vm.expectRevert(
+            abi.encodeWithSelector(EFSLib.MissingContentHash.selector, d, address(consumer))
+        );
+        consumer.place(IEFSIndexerWrite(address(indexer)), schemas, a, d);
+    }
+
+    /// @notice The author's hash does not count for a different placer — but place() requires
+    ///         placer == author, so the only relevant binding is the consumer's own.
+    function test_Place_RevertsOnMalformedContentHash() public {
+        bytes32 d = _mirroredData("MIRROR_BAD_HASH", address(consumer));
+        bytes32 a = _fileAnchor("A_BAD_HASH");
+        string memory upper =
+            "f12209F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08";
+        _seedHash(d, address(consumer), upper);
+        vm.prank(ALICE);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                EFSLib.MalformedContentHash.selector, d, address(consumer), upper
+            )
+        );
+        consumer.place(IEFSIndexerWrite(address(indexer)), schemas, a, d);
+    }
+
+    /// @notice An empty-string binding is bound but not canonical: MalformedContentHash.
+    function test_Place_RevertsOnEmptyContentHash() public {
+        bytes32 d = _mirroredData("MIRROR_EMPTY_HASH", address(consumer));
+        bytes32 a = _fileAnchor("A_EMPTY_HASH");
+        _seedHash(d, address(consumer), "");
+        vm.prank(ALICE);
+        vm.expectRevert(
+            abi.encodeWithSelector(EFSLib.MalformedContentHash.selector, d, address(consumer), "")
+        );
+        consumer.place(IEFSIndexerWrite(address(indexer)), schemas, a, d);
+    }
+
+    /// @notice The symlink→DATA gate asks the same contentHash question of the redirect author.
+    function test_SetRedirect_RevertsOnSymlinkWithoutContentHash() public {
+        bytes32 d = _mirroredData("SYMLINK_FOREIGN_NO_HASH", address(0xBEEF));
+        _seedHash(d, address(0xBEEF), HASH); // the AUTHOR's hash does not help the voucher
+        vm.prank(ALICE);
+        vm.expectRevert(
+            abi.encodeWithSelector(EFSLib.MissingContentHash.selector, d, address(consumer))
+        );
+        consumer.setRedirect(
+            IEFSIndexerWrite(address(indexer)),
+            schemas,
+            keccak256("SRC_NO_HASH"),
+            d,
+            EFSLib.REDIRECT_KIND_SYMLINK
+        );
+    }
+
+    /// @notice Same hash function, different digest from the DATA author: at most one claim
+    ///         matches the bytes, so a strict read under one of them must fail.
+    function test_SetRedirect_RevertsOnContradictoryContentHash() public {
+        bytes32 d = _mirroredData("SYMLINK_CONTRADICTION", address(0xBEEF));
+        _seedHash(d, address(0xBEEF), HASH);
+        _seedHash(
+            d,
+            address(consumer),
+            "f12200000000000000000000000000000000000000000000000000000000000000000"
+        );
+        vm.prank(ALICE);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                EFSLib.ContradictoryContentHash.selector, d, address(consumer), address(0xBEEF)
+            )
+        );
+        consumer.setRedirect(
+            IEFSIndexerWrite(address(indexer)),
+            schemas,
+            keccak256("SRC_CONTRA"),
+            d,
+            EFSLib.REDIRECT_KIND_SYMLINK
+        );
+    }
+
+    /// @notice Passes: the author's matching claim, a claim under a DIFFERENT hash function
+    ///         (not comparable without the bytes), or an author with no claim at all.
+    function test_SetRedirect_ContentHashGatePasses() public {
+        bytes32 same = _mirroredData("SYMLINK_SAME", address(0xBEEF));
+        _seedHash(same, address(0xBEEF), HASH);
+        _seedHash(same, address(consumer), HASH);
+        _symlinkTo(same);
+
+        bytes32 otherFn = _mirroredData("SYMLINK_OTHER_FN", address(0xBEEF));
+        _seedHash(
+            otherFn,
+            address(0xBEEF),
+            "f1b200000000000000000000000000000000000000000000000000000000000000000"
+        );
+        _seedHash(otherFn, address(consumer), HASH);
+        _symlinkTo(otherFn);
+
+        bytes32 authorSilent = _mirroredData("SYMLINK_AUTHOR_SILENT", address(0xBEEF));
+        _seedHash(authorSilent, address(consumer), HASH);
+        _symlinkTo(authorSilent);
+
+        assertEq(indexer.indexedCount(), 3, "all three symlinks attested + indexed");
+    }
+
     /// @notice A symlink at a DATA the author mirrors passes; ANCHOR targets skip the gate.
     function test_SetRedirect_SymlinkGatePassesWithMirrorOrAnchorTarget() public {
         bytes32 mirroredData = keccak256("MIRRORED_DATA_TARGET");
         eas.seedSchema(mirroredData, schemas.data);
-        indexer.seedActiveMirrors(mirroredData, 1);
+        _seedReadable(mirroredData);
         vm.prank(ALICE);
         consumer.setRedirect(
             IEFSIndexerWrite(address(indexer)),
