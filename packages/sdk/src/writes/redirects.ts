@@ -46,7 +46,7 @@ import {
   read,
   resolveAttesters,
 } from '../reads/context.js'
-import { hasActiveMirror } from '../reads/mirror-scan.js'
+import { readabilityAddresses, readabilityGap, readabilityGapHelp } from '../reads/readability.js'
 import {
   canonicalizeSameAs,
   listLensRedirects,
@@ -221,8 +221,8 @@ export function makeRedirectsNs(deps: RedirectsNsDeps): RedirectsNs {
       // symlink AUTHOR as `resolvedBy`, and fetchRef scopes mirrors/properties
       // to that address — a symlink pointing DIRECTLY at a DATA whose retrieval
       // metadata lives under someone ELSE resolves but can never be read.
-      // Require the author's own active mirror on the target before
-      // broadcasting (symlink→ANCHOR targets are unaffected: the walk continues
+      // Require the author's own active mirror AND contentHash on the target
+      // before broadcasting (symlink→ANCHOR targets are unaffected: the walk continues
       // into that anchor's own placements, whose winners carry their metadata).
       if (kindCode(opts?.kind) === REDIRECT_KIND.symlink) {
         await ctx.assertChain?.()
@@ -235,15 +235,12 @@ export function makeRedirectsNs(deps: RedirectsNsDeps): RedirectsNs {
             args: [to],
           })
           if (att.schema.toLowerCase() === dep.schemas.data.toLowerCase()) {
-            const mirrored = await hasActiveMirror(
-              pc,
-              { indexer: dep.contracts.indexer, mirrorSchema: dep.schemas.mirror },
-              to,
-              ctx.attester,
-            )
-            if (!mirrored) {
+            // The SHARED readability predicate: an active mirror AND a well-formed
+            // contentHash, both by the author — the default strict reads need both.
+            const gap = await readabilityGap(pc, readabilityAddresses(dep), to, ctx.attester)
+            if (gap !== undefined) {
               throw new EfsError(
-                `efs.redirects.set: a symlink pointing DIRECTLY at DATA ${to} requires YOUR OWN active mirror on it — reads scope retrieval metadata to the symlink author (resolvedBy), so this link would resolve but never be readable. Attest a mirror via efs.mirrors.add first, or symlink to the file's ANCHOR instead (the walk then uses the placement winner's metadata).`,
+                `efs.redirects.set: a symlink pointing DIRECTLY at DATA ${to} requires YOUR OWN active mirror AND contentHash on it — reads scope retrieval metadata to the symlink author (resolvedBy), so this link would resolve but never be readable by default: ${readabilityGapHelp(gap, to, ctx.attester)}. Or symlink to the file's ANCHOR instead (the walk then uses the placement winner's metadata).`,
                 { code: 'InvalidArgument' },
               )
             }

@@ -48,6 +48,7 @@ import { InvalidDirectoryQuery } from '../src/reads/directory.js'
 import { assertTrust, read, readBytes, readJson, readText } from '../src/reads/fetch.js'
 import { exists, info, locate } from '../src/reads/file.js'
 import { list } from '../src/reads/list.js'
+import { readabilityAddresses, readabilityGap } from '../src/reads/readability.js'
 import type { DataRef, DataUID, DirEntry } from '../src/types.js'
 
 // ── Fixtures ────────────────────────────────────────────────────────────────────
@@ -276,8 +277,15 @@ function makeCtx(opts: {
         case 'getReferencingBySchemaAndAttester': {
           // (source, REDIRECT_SCHEMA, attester, start, length, …) → the physical
           // window; this simple mock holds at most one active record per slot.
-          const [source, , attester, start] = args.args as [Hex, Hex, Address, bigint]
+          const [source, schema, attester, start] = args.args as [Hex, Hex, Address, bigint]
           if (start > 0n) return []
+          // MIRROR schema → the write-side readability scan (hasActiveMirror):
+          // the named attester's mirror UIDs (same rows getDataMirrors serves).
+          if (schema === SCHEMAS.mirror) {
+            return mirrors
+              .filter((m) => m.attester.toLowerCase() === (attester as string).toLowerCase())
+              .map((_, i) => uid(0x9000 + i))
+          }
           const r = redirects[`${source}|${(attester as string).toLowerCase()}`]
           return r ? [r.redirectUID] : []
         }
@@ -1685,6 +1693,74 @@ describe('list({ excludes }) — on-chain tag-exclusion filter (ADR-0011)', () =
     // It fails before ever issuing a directory read (filtered OR unfiltered) — no leak.
     expect(calls.some((c) => c.fn === 'getDirectoryPageFiltered')).toBe(false)
     expect(calls.some((c) => c.fn === 'getDirectoryPageByAddressList')).toBe(false)
+  })
+})
+
+// ── Write-side readability predicate ⇔ the strict reads ─────────────────────────
+
+describe('readabilityGap agrees with the default strict reads (symlink → DATA)', () => {
+  // A symlink at /docs/readme.md → DATA D, authored by LENS. Resolution reports
+  // LENS as resolvedBy, so the strict reads look up LENS's mirror AND LENS's
+  // contentHash. The write gates (redirects.set, the symlink/hardlink submit
+  // boundary, pins.place) ask readabilityGap — it must refuse exactly the worlds
+  // where readText throws, and pass exactly those where it succeeds.
+  const D = uid(0xd0) as DataUID
+  const HASH_KEY = uid(0x3000)
+  const HASH_PROP = uid(0x3001)
+  const bytes = new TextEncoder().encode('hello')
+  const uri = `data:text/plain;base64,${Buffer.from(bytes).toString('base64')}`
+  const world = (hash: 'none' | 'good' | 'malformed') =>
+    makeCtx({
+      edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
+      keyAnchors: {
+        [`${DOCS_ANCHOR}|readme.md`]: FILE_ANCHOR,
+        ...(hash !== 'none' ? { [`${D}|contentHash`]: HASH_KEY } : {}),
+      },
+      redirects: {
+        [`${FILE_ANCHOR}|${LENS.toLowerCase()}`]: { redirectUID: uid(0xf01), target: D, kind: 2 },
+      },
+      nodes: { [D]: SCHEMAS.data },
+      // LENS added a mirror on D (what the old gate's error told the author to do).
+      mirrors: [{ uri, attester: LENS }],
+      pinTargets: { [`${HASH_KEY}|${LENS.toLowerCase()}`]: HASH_PROP },
+      attestations: {
+        [HASH_PROP]: propertyData(hash === 'good' ? hashContent(bytes) : 'not-a-hash'),
+      },
+    })
+  const opts = { lens: LENS, followRedirects: true }
+  const gapOf = (ctx: ReadContext) =>
+    readabilityGap(ctx.publicClient, readabilityAddresses(ctx.deployment), D, LENS)
+
+  it('mirror-only: the gate refuses (contentHash) — and readText indeed throws MissingContentHash', async () => {
+    const ctx = world('none')
+    expect((await locate(ctx, '/docs/readme.md', opts))?.resolvedBy).toBe(LENS)
+    expect(await gapOf(ctx)).toBe('contentHash')
+    const file = await read(ctx, '/docs/readme.md', opts)
+    expect(file.verification).toBe('no-claim') // bytes come back, unverifiable
+    await expect(readText(ctx, '/docs/readme.md', opts)).rejects.toBeInstanceOf(MissingContentHash)
+  })
+
+  it('malformed hash: the gate refuses — and readText indeed throws MalformedClaim', async () => {
+    const ctx = world('malformed')
+    expect(await gapOf(ctx)).toBe('malformed-contentHash')
+    await expect(readText(ctx, '/docs/readme.md', opts)).rejects.toBeInstanceOf(MalformedClaim)
+  })
+
+  it('mirror + contentHash by the author: the gate passes — and readText succeeds', async () => {
+    const ctx = world('good')
+    expect(await gapOf(ctx)).toBeUndefined()
+    await expect(readText(ctx, '/docs/readme.md', opts)).resolves.toBe('hello')
+  })
+
+  it("another attester's contentHash does not count — reads scope it to resolvedBy", async () => {
+    // The hash is bound by OTHER, not by LENS (the symlink author).
+    const ctx = makeCtx({
+      keyAnchors: { [`${D}|contentHash`]: HASH_KEY },
+      mirrors: [{ uri, attester: LENS }],
+      pinTargets: { [`${HASH_KEY}|${OTHER.toLowerCase()}`]: HASH_PROP },
+      attestations: { [HASH_PROP]: propertyData(hashContent(bytes)) },
+    })
+    expect(await gapOf(ctx)).toBe('contentHash')
   })
 })
 

@@ -886,9 +886,11 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
         () => dep.chainId,
       ) as unknown as EdgeSubmitContext['publicClient'],
       easAddress: dep.contracts.eas,
-      // The layered boundary's placement gates (stamped PIN plans) read the
-      // indexer for the active-mirror readability proof.
+      // The layered boundary's placement gates (stamped PIN / symlink plans) read
+      // the indexer + EdgeResolver for the readability proof (an active mirror
+      // AND a contentHash by the submitter).
       indexerAddress: dep.contracts.indexer,
+      edgeResolverAddress: dep.contracts.edgeResolver,
       chainId: dep.chainId,
       attester,
       // Same fail-closed wrong-chain guard as `fs.write`, run before any standalone-verb

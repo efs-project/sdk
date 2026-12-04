@@ -20,6 +20,7 @@ import {
 } from 'viem'
 import { describe, expect, it } from 'vitest'
 import type { EfsDeployment, EfsSchemaUIDs } from '../src/chain/deployments.js'
+import { hashContent } from '../src/content/hash.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
@@ -297,6 +298,19 @@ function attestedLog(schema: Hex, mintedUID: Hex, logIndex: number): Log {
 }
 
 /** A mock submit context recording each layer's multiAttest requests. */
+/** The readability proof's contentHash fixtures: the PROPERTY key-anchor under a
+ * gated DATA, and the connected attester's bound contentHash PROPERTY. */
+const HASH_KEY = uid(0x4a51)
+const HASH_PROP = uid(0x4a52)
+const GOOD_HASH = hashContent(new Uint8Array([1, 2, 3]))
+/** The DATA targets the submit-boundary mock serves a contentHash for. */
+const HASHED_TARGETS = new Set<Hex>([uid(0x900)])
+const hashPropAttestation = (value: string) => ({
+  uid: HASH_PROP,
+  schema: SCHEMAS.property,
+  data: encodeAbiParameters([{ type: 'string' }], [value]),
+})
+
 function makeSubmitCtx(): {
   ctx: EdgeSubmitContext
   calls: { schema: Hex; data: { refUID: Hex; data: Hex; revocable: boolean }[] }[][]
@@ -362,12 +376,25 @@ function makeSubmitCtx(): {
             ),
           }
         }
+        if (queried === HASH_PROP) return hashPropAttestation(GOOD_HASH)
         return { uid: queried, attester: ATTESTER, schema: SCHEMAS.data }
       }
       if (args.functionName === 'getReferencingBySchemaAndAttesterCount') return 1n
       if (args.functionName === 'getReferencingBySchemaAndAttester') return [uid(0x3141)]
-      // The layered submitter's get-or-create probe (r3743049284): slot free.
-      if (args.functionName === 'resolveAnchor') return uid(0)
+      // The readability proof's contentHash lookup (key-anchor → binding).
+      if (args.functionName === 'getActivePinTarget') {
+        const [keyAnchor, who] = (args.args ?? []) as [Hex, Address]
+        return keyAnchor === HASH_KEY && who.toLowerCase() === ATTESTER.toLowerCase()
+          ? HASH_PROP
+          : uid(0)
+      }
+      if (args.functionName === 'resolveAnchor') {
+        const [target, name, forSchema] = (args.args ?? []) as [Hex, string, Hex]
+        if (HASHED_TARGETS.has(target) && name === 'contentHash' && forSchema === SCHEMAS.property)
+          return HASH_KEY
+        // The layered submitter's get-or-create probe (r3743049284): slot free.
+        return uid(0)
+      }
       throw new Error(`submit-ctx mock: unexpected readContract ${args.functionName}`)
     },
     async waitForTransactionReceipt({ hash }: { hash: Hex }) {
@@ -383,6 +410,7 @@ function makeSubmitCtx(): {
       publicClient: publicClient as unknown as EdgeSubmitContext['publicClient'],
       easAddress: EAS,
       indexerAddress: addr(0x1dc5),
+      edgeResolverAddress: addr(0xed6e),
       chainId: 11155111,
       attester: ATTESTER,
       account: ATTESTER,
@@ -1146,8 +1174,28 @@ describe('makePinsNs', () => {
     mirrors?: bigint
     /** Physical offset of the ONE active MIRROR row (revoked slots keep theirs). */
     activeSlot?: number
+    /** The connected attester's contentHash on DATA (default a canonical hash;
+     * `null` = no binding at all). */
+    contentHash?: string | null
   }) =>
     makeReadClient((fn, args) => {
+      // The readability proof's contentHash lookup on DATA.
+      if (fn === 'resolveAnchor') {
+        return args[0] === DATA &&
+          args[1] === 'contentHash' &&
+          args[2] === SCHEMAS.property &&
+          over?.contentHash !== null
+          ? HASH_KEY
+          : uid(0)
+      }
+      if (fn === 'getActivePinTarget') {
+        return args[0] === HASH_KEY && (args[1] as Address).toLowerCase() === ATTESTER.toLowerCase()
+          ? HASH_PROP
+          : uid(0)
+      }
+      if (fn === 'getAttestation' && args[0] === HASH_PROP) {
+        return hashPropAttestation(over?.contentHash ?? GOOD_HASH)
+      }
       if (fn === 'getAttestation') {
         // Dispatch on the queried UID: the gate reads BOTH sides of the PIN.
         if (args[0] === ANCHOR) {
@@ -1235,6 +1283,41 @@ describe('makePinsNs', () => {
     const err = await pins.place(ANCHOR, DATA).catch((e) => e)
     expect((err as { code?: string }).code).toBe('InvalidArgument')
     expect(String((err as Error).message)).toMatch(/NO active mirror/)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('place REFUSES a mirrored DATA with NO contentHash by the placer — default reads would throw MissingContentHash', async () => {
+    // A mirror alone passed the old gate, but reads scope the contentHash to the
+    // placement attester and the strict reads (verify on by default) need it.
+    const { ctx, calls } = makeSubmitCtx()
+    const pins = makePinsNs({
+      getDeployment: () => deployment,
+      publicClient: gateClient({ contentHash: null }) as never,
+      submitContext: () => ctx,
+      attester: () => ATTESTER,
+      revoke: async () => uid(0),
+    })
+    const err = await pins.place(ANCHOR, DATA).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    const msg = String((err as Error).message)
+    expect(msg).toMatch(/no `contentHash` attested by/)
+    expect(msg).toMatch(/efs\.mirrors\.add/) // names BOTH steps
+    expect(msg).toMatch(/efs\.props\.set\(.*'contentHash'/)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('place REFUSES a DATA whose placer contentHash is MALFORMED (MalformedClaim on read)', async () => {
+    const { ctx, calls } = makeSubmitCtx()
+    const pins = makePinsNs({
+      getDeployment: () => deployment,
+      publicClient: gateClient({ contentHash: 'deadbeef' }) as never,
+      submitContext: () => ctx,
+      attester: () => ATTESTER,
+      revoke: async () => uid(0),
+    })
+    const err = await pins.place(ANCHOR, DATA).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/MALFORMED `contentHash`/)
     expect(calls).toHaveLength(0)
   })
 

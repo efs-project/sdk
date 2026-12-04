@@ -319,6 +319,11 @@ export interface FileWriteGraph {
    * proof scans the submitter's active mirrors on the target DATA with it
    * (r3741235144). Same fail-closed rule as `dataSchemaUID`. */
   readonly mirrorSchemaUID?: Hex
+  /** The deployment's PROPERTY schema UID — the same readability proof (hardlink
+   * and SYMLINK→DATA plans) reads the submitter's `contentHash` binding on the
+   * target with it: the default strict reads throw `MissingContentHash` without
+   * one. Same fail-closed rule as `mirrorSchemaUID`. */
+  readonly propertySchemaUID?: Hex
   /** The deployment's ANCHOR schema UID + the CONCRETE existing file-ANCHOR the
    * plan reuses (overwrite/relink), when one was supplied — the submitter
    * verifies the reused definition IS an ANCHOR before broadcasting
@@ -557,6 +562,7 @@ export function buildFileWriteGraph(input: FileWriteGraphInput): FileWriteGraph 
       hardlink: true,
       dataSchemaUID: schemas.data,
       mirrorSchemaUID: schemas.mirror,
+      propertySchemaUID: schemas.property,
       anchorSchemaUID: schemas.anchor,
       hardlinkDataUID: input.content.dataUID,
       ...(input.existingAncestorTagUIDs !== undefined && input.existingAncestorTagUIDs.length > 0

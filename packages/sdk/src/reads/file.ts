@@ -363,28 +363,61 @@ export async function readReservedProperty(
   key: 'contentType' | 'contentHash' | 'size' | 'name',
 ): Promise<ReservedProperty> {
   const { contracts, schemas } = ctx.deployment
+  return readReservedPropertyAt(
+    ctx.publicClient,
+    {
+      indexer: contracts.indexer,
+      edgeResolver: contracts.edgeResolver,
+      eas: contracts.eas,
+      propertySchema: schemas.property,
+    },
+    dataUID,
+    attester,
+    key,
+  )
+}
 
-  const keyAnchor = await read<Hex>(ctx.publicClient, {
-    address: contracts.indexer,
+/** The addresses + schema {@link readReservedPropertyAt} reads through. */
+export type ReservedPropertyAddresses = {
+  indexer: Address
+  edgeResolver: Address
+  eas: Address
+  propertySchema: Hex
+}
+
+/**
+ * {@link readReservedProperty} over a bare client + addresses — the SAME lookup,
+ * for callers that hold no {@link ReadContext} (the write-side readability gates
+ * in `writes/submit.ts`, which must ask exactly what the reader asks).
+ */
+export async function readReservedPropertyAt(
+  publicClient: ReadContext['publicClient'],
+  where: ReservedPropertyAddresses,
+  dataUID: Hex,
+  attester: Address,
+  key: 'contentType' | 'contentHash' | 'size' | 'name',
+): Promise<ReservedProperty> {
+  const keyAnchor = await read<Hex>(publicClient, {
+    address: where.indexer,
     abi: indexerAbi,
     functionName: 'resolveAnchor',
     // Key-anchor names are canonical (specs/02). Reserved keys encode to
     // themselves; callers that smuggle CUSTOM keys through this reader
     // (props.get) get them encoded here — the key-lookup choke point.
-    args: [dataUID, encodeName(key), schemas.property],
+    args: [dataUID, encodeName(key), where.propertySchema],
   })
   if (keyAnchor === ZERO_UID) return {}
 
-  const propertyUID = await read<Hex>(ctx.publicClient, {
-    address: contracts.edgeResolver,
+  const propertyUID = await read<Hex>(publicClient, {
+    address: where.edgeResolver,
     abi: edgeResolverAbi,
     functionName: 'getActivePinTarget',
-    args: [keyAnchor, attester, schemas.property],
+    args: [keyAnchor, attester, where.propertySchema],
   })
   if (propertyUID === ZERO_UID) return {}
 
-  const att = await read<{ data: Hex }>(ctx.publicClient, {
-    address: contracts.eas,
+  const att = await read<{ data: Hex }>(publicClient, {
+    address: where.eas,
     abi: easAbi,
     functionName: 'getAttestation',
     args: [propertyUID],

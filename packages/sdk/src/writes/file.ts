@@ -535,10 +535,12 @@ export async function writeFileTier1(
     walletClient: ctx.walletClient,
     publicClient: ctx.publicClient,
     easAddress: deployment.contracts.eas,
-    // The hardlink gate's readability proof reads the indexer (fs.write never
+    // The hardlink gate's readability proof reads the indexer + EdgeResolver
+    // (mirror scan + contentHash binding; fs.write never
     // builds hardlink plans today, but the seam must not fail closed spuriously
     // for a future caller).
     indexerAddress: deployment.contracts.indexer,
+    edgeResolverAddress: deployment.contracts.edgeResolver,
     contentHash,
     chainId: deployment.chainId,
     attester,

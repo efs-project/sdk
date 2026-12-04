@@ -23,6 +23,7 @@ import {
 } from 'viem'
 import { describe, expect, expectTypeOf, it } from 'vitest'
 import type { EfsDeployment, EfsSchemaUIDs } from '../src/chain/deployments.js'
+import { hashContent } from '../src/content/hash.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
@@ -801,6 +802,7 @@ function makeSubmitCtx(): {
       publicClient: publicClient as unknown as EdgeSubmitContext['publicClient'],
       easAddress: EAS,
       indexerAddress: INDEXER,
+      edgeResolverAddress: addr(0xed6e),
       chainId: 11155111,
       attester: ATTESTER,
       account: ATTESTER,
@@ -811,6 +813,8 @@ function makeSubmitCtx(): {
 describe('makeRedirectsNs', () => {
   const FROM = uid(0x100)
   const TO = uid(0x200)
+  const GATE_HASH_KEY = uid(0x4a51) // the contentHash key-anchor under TO
+  const GATE_HASH_PROP = uid(0x4a52) // the author's contentHash PROPERTY on TO
 
   /** Namespace under test with a recording indexer-lifecycle harness. */
   function harness(
@@ -820,7 +824,9 @@ describe('makeRedirectsNs', () => {
       failIndexerCall?: boolean
       failIndexerCallWith?: Error
       failWaitForReceipt?: Error
-      symlinkGate?: { targetSchema?: Hex; mirrors?: bigint }
+      /** `contentHash`: the author's contentHash on the target (default a
+       * canonical hash; `null` = no binding). */
+      symlinkGate?: { targetSchema?: Hex; mirrors?: bigint; contentHash?: string | null }
     },
   ) {
     const indexerCalls: { fn: string; uid: Hex }[] = []
@@ -831,7 +837,33 @@ describe('makeRedirectsNs', () => {
       // The symlink→DATA gate's reads: by default the target is an ANCHOR
       // (gate no-ops); `opts.symlinkGate` overrides for the DATA cases.
       publicClient: {
-        async readContract(a: { functionName: string }) {
+        async readContract(a: { functionName: string; args?: readonly unknown[] }) {
+          const args = a.args ?? []
+          // The readability proof's contentHash lookup (key-anchor → binding → value).
+          if (a.functionName === 'resolveAnchor') {
+            return args[0] === TO &&
+              args[1] === 'contentHash' &&
+              args[2] === SCHEMAS.property &&
+              opts?.symlinkGate?.contentHash !== null
+              ? GATE_HASH_KEY
+              : uid(0)
+          }
+          if (a.functionName === 'getActivePinTarget') {
+            return args[0] === GATE_HASH_KEY &&
+              (args[1] as Address).toLowerCase() === ATTESTER.toLowerCase()
+              ? GATE_HASH_PROP
+              : uid(0)
+          }
+          if (a.functionName === 'getAttestation' && args[0] === GATE_HASH_PROP) {
+            return {
+              uid: GATE_HASH_PROP,
+              schema: SCHEMAS.property,
+              data: encodeAbiParameters(
+                [{ type: 'string' }],
+                [opts?.symlinkGate?.contentHash ?? hashContent(new Uint8Array([1]))],
+              ),
+            }
+          }
           if (a.functionName === 'getAttestation') {
             return { schema: opts?.symlinkGate?.targetSchema ?? SCHEMAS.anchor }
           }
@@ -999,7 +1031,25 @@ describe('makeRedirectsNs', () => {
     expect(indexerCalls).toHaveLength(0) // nothing indexed
   })
 
-  it('a symlink at a DATA the author mirrors passes the gate', async () => {
+  it('a symlink at a DATA the author mirrors but has NO contentHash on refuses — default reads would throw MissingContentHash', async () => {
+    // The old gate checked only the mirror (and its error told the caller to add
+    // just that). resolvedBy is the symlink author, so the strict reads look up
+    // the AUTHOR's contentHash: without one, readText/readBytes/readJson throw.
+    const { ctx, calls } = makeSubmitCtx()
+    const { ns, indexerCalls } = harness(makeChain({}), ctx, {
+      symlinkGate: { targetSchema: SCHEMAS.data, mirrors: 1n, contentHash: null },
+    })
+    const err = await ns.set(FROM, TO, { kind: 'symlink' }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    const msg = String((err as Error).message)
+    expect(msg).toMatch(/no `contentHash` attested by/)
+    expect(msg).toMatch(/efs\.mirrors\.add/) // names BOTH steps
+    expect(msg).toMatch(/efs\.props\.set\(.*'contentHash'/)
+    expect(calls).toHaveLength(0)
+    expect(indexerCalls).toHaveLength(0)
+  })
+
+  it('a symlink at a DATA the author mirrors AND hashes passes the gate', async () => {
     const { ctx } = makeSubmitCtx()
     const { ns } = harness(makeChain({}), ctx, {
       symlinkGate: { targetSchema: SCHEMAS.data, mirrors: 1n },
@@ -1028,6 +1078,7 @@ describe('makeRedirectsNs', () => {
           if (a.functionName === 'getAttestation') return { schema: SCHEMAS.data }
           if (a.functionName === 'getReferencingBySchemaAndAttesterCount') return 0n
           if (a.functionName === 'getReferencingBySchemaAndAttester') return []
+          if (a.functionName === 'resolveAnchor') return uid(0) // no contentHash either
           throw new Error(`unexpected ${a.functionName}`)
         },
       },
