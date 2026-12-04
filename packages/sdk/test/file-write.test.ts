@@ -1287,10 +1287,10 @@ describe('writeFileTier1 — per-chain gas policy (ADR-0024)', () => {
     const receipt = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
       contentType: 'text/plain',
     })
-    // 3M per attestation, 15M ceiling: L1 2 | L2 7 → 4 + 3 | L3 4 whole (12M) | L4 the
-    // /docs visibility TAG.
+    // 3M per attestation, 15M ceiling: L1 2 | L2 7 → 4 + 3 (the 3 estimated again right
+    // before they go) | L3 4 whole (12M) | L4 the /docs visibility TAG.
     expect(sent.map((l) => l.entries.length)).toEqual([2, 4, 3, 4, 1])
-    expect(estimates).toEqual([2, 7, 4, 3, 4, 1])
+    expect(estimates).toEqual([2, 7, 4, 3, 3, 4, 1])
     // 2 storage deploys + 5 multiAttests.
     expect(receipt.signatureCount).toBe(7)
   })

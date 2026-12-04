@@ -16,6 +16,7 @@ import {
 } from 'viem'
 import type { Hex } from 'viem'
 import { easAbi } from './eas/abi.js'
+import { isAbiRevertData } from './revert-data.js'
 
 /** Open string-union of error codes — open (`string & {}`) so adding a code is
  * never a breaking change for an exhaustive `switch`. */
@@ -718,16 +719,6 @@ const INVALID_INPUT_RPC_ERROR_CODE = -32000
 // processing transaction: reverted ...` (with `data: '0x'` for a reason-less
 // revert).
 const EXECUTION_REVERTED_TEXT = /execution reverted|VM Exception while processing transaction/i
-
-/** `true` for bytes shaped like ABI revert data: a 4-byte selector followed by
- * whole 32-byte words. A revert from a contract outside our ABI (decoding
- * failed) still has this shape; a node error string or a bare 32-byte tx hash
- * that a wallet put in `data` does not. */
-function isAbiRevertData(raw: unknown): boolean {
-  if (typeof raw !== 'string' || !isHex(raw, { strict: true })) return false
-  const n = size(raw)
-  return n >= 4 && (n - 4) % 32 === 0
-}
 
 /** `true` when `code` is on any error in `err`'s cause chain. Cycle-guarded. */
 function chainHasCode(err: unknown, code: number): boolean {

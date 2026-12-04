@@ -1,12 +1,19 @@
 import {
+  http,
   type Address,
+  type BaseError,
   ContractFunctionRevertedError,
   type Hex,
   type Log,
+  RpcRequestError,
   type TransactionReceipt,
+  createPublicClient,
   encodeAbiParameters,
   encodeEventTopics,
+  fallback,
+  toFunctionSelector,
 } from 'viem'
+import { sepolia } from 'viem/chains'
 import { describe, expect, it } from 'vitest'
 import type { EfsSchemaUIDs } from '../src/chain/deployments.js'
 import { hashContent } from '../src/content/hash.js'
@@ -62,6 +69,14 @@ const EXISTING_ANCHOR = uid(0xea00)
 const HASH_KEY = uid(0x4a51) // the contentHash key-anchor under EXISTING_DATA
 const HASH_PROP = uid(0x4a52) // the submitter's contentHash PROPERTY on EXISTING_DATA
 const ACCOUNT: Address = '0x00000000000000000000000000000000000acc01'
+/** A node that ANSWERED the estimate with an error (viem's real class for a JSON-RPC error
+ * reply): halving may help. A code-less error means no node answered, which stops at once. */
+const nodeInternalError = () =>
+  new RpcRequestError({
+    body: { method: 'eth_estimateGas' },
+    url: 'http://node.invalid',
+    error: { code: -32603, message: 'internal error' },
+  })
 
 const baseInput = {
   path: '/docs/readme.md',
@@ -315,7 +330,7 @@ function makeMockChain(opts: MockChainOptions = {}) {
     estimates.push(entries)
     estimateAccounts.push(args.account)
     const n = estimates.length
-    if (opts.estimateThrowOnCall === n) throw new Error('fetch failed: estimate socket hang up')
+    if (opts.estimateThrowOnCall === n) throw nodeInternalError()
     opts.estimateHook?.(entries, n)
     if (opts.estimateRace?.call === n) {
       claimed.push(opts.estimateRace.slot)
@@ -1536,8 +1551,10 @@ describe('submitWriteTier1 — per-chain gas ceiling (maxBatchGas, ADR-0024)', (
       SCHEMAS.anchor,
     ])
     expect(sent[2]?.entries.every((e) => e.schema === SCHEMAS.property)).toBe(true)
-    // Estimates: L1 once; L2 7 → 4, then the remaining 3; L3 4 → 2, then the remaining 2.
-    expect(estimates.map((e) => e.length)).toEqual([2, 7, 4, 3, 4, 2, 2])
+    // Estimates: L1 once; L2 7 → 4, then the remaining 3 (all sized before any is
+    // sent), then the 3 again right before they go; L3 4 → 2, the remaining 2, and
+    // those 2 again before they go.
+    expect(estimates.map((e) => e.length)).toEqual([2, 7, 4, 3, 3, 4, 2, 2, 2])
     // Estimated as the signing account.
     expect(new Set(estimateAccounts)).toEqual(new Set([ACCOUNT]))
 
@@ -1676,9 +1693,7 @@ describe('submitWriteTier1 — per-chain gas ceiling (maxBatchGas, ADR-0024)', (
     const { ctx, sent, estimates } = makeMockChain({
       gasOf: sepoliaLike,
       estimateHook: (entries) => {
-        if (entries.some((e) => e.schema === SCHEMAS.mirror)) {
-          throw new Error('fetch failed: estimate socket hang up')
-        }
+        if (entries.some((e) => e.schema === SCHEMAS.mirror)) throw nodeInternalError()
       },
     })
     const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
@@ -1694,7 +1709,7 @@ describe('submitWriteTier1 — per-chain gas ceiling (maxBatchGas, ADR-0024)', (
     expect(w.cause).toBeInstanceOf(GasEstimateFailed)
     expect((w.cause as GasEstimateFailed).code).toBe('GasEstimateFailed')
     expect((w.cause as GasEstimateFailed).refs).toEqual(['mirror:0'])
-    expect(String(((w.cause as Error).cause as Error).message)).toMatch(/socket hang up/)
+    expect(String(((w.cause as Error).cause as Error).message)).toMatch(/internal error/)
   })
 
   it('a node that cannot estimate at all fails the FIRST layer with nothing sent', async () => {
@@ -1858,6 +1873,361 @@ describe('submitWriteTier1 — per-chain gas ceiling (maxBatchGas, ADR-0024)', (
     await submitWriteTier1(plan, withCeiling(ctx))
     expect(sent[0]?.entries).toHaveLength(2) // 2 × 7.5M = 15M: fits, sent whole
     expect(sent[0]?.args.gas).toBe(16_777_216n)
+  })
+
+  // ── Real error shapes (viem's own http/fallback transports, not made-up errors) ──
+  // The MIRROR's layer (L2) is estimated through a real viem client whose node answers
+  // with each shape; every other layer estimates normally. Each case asserts whether the
+  // batch was halved (the estimate sizes), what was sent, the error class and its text.
+  type NodeAnswer =
+    | { error: { code: number; message: string; data?: Hex } }
+    | { status: number; error?: { code: number; message: string } }
+    | 'hang'
+  const httpNode = (a: NodeAnswer, i: number) =>
+    http(`http://127.0.0.${i + 1}:1`, {
+      retryCount: 0,
+      timeout: 100,
+      fetchFn: async (_url, init) => {
+        const { id } = JSON.parse(String(init?.body)) as { id: number }
+        if (a === 'hang') {
+          return new Promise<Response>((_res, rej) =>
+            init?.signal?.addEventListener('abort', () => rej(init.signal?.reason)),
+          )
+        }
+        if ('status' in a) {
+          // A provider answers a rate limit either as plain text or as a JSON-RPC body.
+          if (a.error === undefined) return new Response('rate limited', { status: a.status })
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: a.error }), {
+            status: a.status,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: a.error }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+  const realNode = (answers: NodeAnswer[]) =>
+    createPublicClient({
+      chain: sepolia,
+      transport:
+        answers.length === 1
+          ? httpNode(answers[0] as NodeAnswer, 0)
+          : fallback(answers.map(httpNode), { retryCount: 0 }),
+    })
+  /** The mock chain, with every estimate of a batch holding the MIRROR sent to a real node. */
+  const answeringL2 = (
+    answers: NodeAnswer[],
+    failWhen = (e: { schema: Hex }[]) => e.some((x) => x.schema === SCHEMAS.mirror),
+    via: 'contract' | 'raw' = 'contract',
+  ) => {
+    const chain = makeMockChain({ gasOf: sepoliaLike })
+    const base = chain.ctx.publicClient.estimateContractGas
+    if (base === undefined) throw new Error('mock has no estimate')
+    const node = realNode(answers)
+    const estimateContractGas: typeof base = async (args) => {
+      const gas = await base(args) // records the batch in chain.estimates
+      const entries = args.args[0].flatMap((r) => r.data.map(() => ({ schema: r.schema })))
+      if (!failWhen(entries)) return gas
+      if (via === 'raw') {
+        // A wrapper that estimates the encoded call itself: viem leaves the revert
+        // undecoded (ExecutionRevertedError); the selector is only on the inner RpcRequestError.
+        return node.estimateGas({
+          account: '0x0000000000000000000000000000000000000001',
+          to: '0x0000000000000000000000000000000000000002',
+          data: '0x',
+        })
+      }
+      return node.estimateContractGas(args as Parameters<typeof node.estimateContractGas>[0])
+    }
+    return {
+      ...chain,
+      ctx: withCeiling({
+        ...chain.ctx,
+        publicClient: { ...chain.ctx.publicClient, estimateContractGas },
+      }),
+    }
+  }
+  const REASON_DATA =
+    `0x08c379a0${encodeAbiParameters([{ type: 'string' }], ['Nope']).slice(2)}` as Hex
+  const NAMED_REVERT = {
+    error: { code: 3, message: 'execution reverted: Nope', data: REASON_DATA },
+  }
+  const l2Sizes = (estimates: readonly unknown[][]) => estimates.slice(1).map((e) => e.length)
+  const notSent = async (answers: NodeAnswer[]) => {
+    const { ctx, sent, estimates } = answeringL2(answers)
+    const err = await submitWriteTier1(buildFileWriteGraph(bytesInput), ctx).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    const w = err as WriteNotSentError
+    expect(w.layer).toBe(2)
+    expect(w.message).toMatch(/never broadcast/)
+    expect(sent).toHaveLength(1) // L1 only: nothing of the MIRROR's layer
+    return { w, sizes: l2Sizes(estimates) }
+  }
+  const revertReason = (e: unknown) =>
+    (
+      (e as BaseError).walk(
+        (x) => x instanceof ContractFunctionRevertedError,
+      ) as ContractFunctionRevertedError | null
+    )?.reason
+
+  it('real shape — code 3 with a reason: stops at once, reported as the revert; the reason stays on .cause', async () => {
+    const { w, sizes } = await notSent([NAMED_REVERT])
+    expect(sizes).toEqual([7])
+    expect(w.message).toMatch(/Contract reverted with Error\(<string, 4 chars>\)\./)
+    // Deliberately not echoed into SDK text (#24 security review); the full reason is on .cause.
+    expect(w.message).not.toMatch(/Nope/)
+    expect(revertReason(w.cause)).toBe('Nope')
+  })
+
+  it('real shape — code 3 with a custom-error selector: stops at once, named in the text', async () => {
+    const { w, sizes } = await notSent([
+      {
+        error: {
+          code: 3,
+          message: 'execution reverted',
+          data: toFunctionSelector('InvalidSchema()'),
+        },
+      },
+    ])
+    expect(sizes).toEqual([7])
+    expect(w.message).toMatch(/revert: InvalidSchema/)
+  })
+
+  for (const [name, answer, detail] of [
+    [
+      '-32000 bare "execution reverted"',
+      { error: { code: -32000, message: 'execution reverted' } },
+      /Execution reverted for an unknown reason/,
+    ],
+    [
+      // A wallet or proxy that puts a 32-byte tx hash in `data`: not ABI revert data.
+      '-32603 carrying a tx hash in data',
+      {
+        error: {
+          code: -32603,
+          message: 'Internal error',
+          data: `0x${'ab'.repeat(32)}`,
+        },
+      },
+      /./,
+    ],
+    [
+      "-32000 at the node's gas cap",
+      { error: { code: -32000, message: 'gas required exceeds allowance (16777216)' } },
+      /gas required exceeds allowance/,
+    ],
+    [
+      '-32603 internal error',
+      { error: { code: -32603, message: 'internal error' } },
+      /internal error/,
+    ],
+  ] as const) {
+    it(`real shape — ${name}: halved down to the MIRROR alone, then GasEstimateFailed`, async () => {
+      const { w, sizes } = await notSent([answer])
+      expect(sizes).toEqual([7, 4, 2, 1])
+      expect(w.cause).toBeInstanceOf(GasEstimateFailed)
+      expect((w.cause as GasEstimateFailed).refs).toEqual(['mirror:0'])
+      expect((w.cause as GasEstimateFailed).message).toMatch(/the estimate call failed/)
+      expect((w.cause as GasEstimateFailed).message).toMatch(detail)
+    })
+  }
+
+  for (const [name, answers, text] of [
+    [
+      '-32000 insufficient funds',
+      [
+        {
+          error: {
+            code: -32000,
+            message: 'insufficient funds for gas * price + value: balance 0, tx cost 1, overshot 1',
+          },
+        },
+      ],
+      /cannot pay for this gas/,
+    ],
+    ['HTTP 429', [{ status: 429 }], /no RPC endpoint answered/],
+    // viem ≥ 2.52 returns a non-2xx JSON-RPC body as that RPC error, not HttpRequestError.
+    [
+      'HTTP 429 with a JSON-RPC body (Alchemy-style code 429)',
+      [{ status: 429, error: { code: 429, message: 'Your app has exceeded its capacity' } }],
+      /no RPC endpoint answered/,
+    ],
+    [
+      '-32005 limit exceeded (Infura-style)',
+      [{ error: { code: -32005, message: 'project ID request rate exceeded' } }],
+      /no RPC endpoint answered/,
+    ],
+    ['a timeout', ['hang'], /no RPC endpoint answered/],
+    // viem's fallback keeps only the LAST endpoint's error: a revert worded outside
+    // /execution reverted/ (here a Nethermind-style -32015) then a 429 reads as unanswered.
+    [
+      'fallback: an odd-worded revert, then a 429',
+      [
+        { error: { code: -32015, message: 'VM execution error.', data: REASON_DATA } },
+        { status: 429 },
+      ],
+      /no RPC endpoint answered/,
+    ],
+  ] as const) {
+    it(`real shape — ${name}: stops at once (no halving), GasEstimateFailed, nothing in the layer sent`, async () => {
+      const { w, sizes } = await notSent([...answers] as NodeAnswer[])
+      expect(sizes).toEqual([7])
+      expect(w.cause).toBeInstanceOf(GasEstimateFailed)
+      expect((w.cause as GasEstimateFailed).refs).toHaveLength(7)
+      expect((w.cause as GasEstimateFailed).message).toMatch(text)
+    })
+  }
+
+  it('real shape — fallback: a standard revert, then a 429: viem stops at the revert, so it is reported as the revert', async () => {
+    const { w, sizes } = await notSent([NAMED_REVERT, { status: 429 }])
+    expect(sizes).toEqual([7])
+    expect(revertReason(w.cause)).toBe('Nope')
+  })
+
+  it('a LATER part of a layer that cannot be sent stops the layer before ANY part of it is sent', async () => {
+    // Ceiling 6M splits L3 into single PINs. The placement PIN (always last) alone is
+    // 16M, over the 15,978,300 single-send limit. Every L3 part is estimated before the
+    // first is sent, so not one PIN goes out; estimating part by part would have sent
+    // three PINs and then refused the placement.
+    const plan = buildFileWriteGraph(bytesInput)
+    const isPlacement = (e: { schema: Hex; refUID: Hex }) =>
+      e.schema === SCHEMAS.pin && e.refUID === minted(0)
+    const { ctx, sent } = makeMockChain({
+      gasOf: (e) => (isPlacement(e as { schema: Hex; refUID: Hex }) ? 16_000_000n : sepoliaLike(e)),
+    })
+    const err = await submitWriteTier1(plan, withCeiling(ctx, 6_000_000n)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect((err as WriteNotSentError).layer).toBe(3)
+    expect((err as WriteNotSentError).cause).toBeInstanceOf(GasCeilingExceeded)
+    // L1 and L2's three parts landed; NOT ONE of L3's four PINs was sent.
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 2, 2, 3])
+  })
+
+  it('a slot race on a sent part plans the rest of the layer again, in order', async () => {
+    // L2 splits at 6M; its first part reverts on chain because a planned anchor slot was
+    // claimed. The anchor is rebound and the WHOLE remainder is partitioned again, so
+    // the raced part's records go next, not after parts queued for the old remainder.
+    const plan = buildFileWriteGraph(bytesInput)
+    const slot = { name: 'contentType', forSchema: SCHEMAS.property, uid: uid(0x6a13) }
+    const { ctx, sent } = makeMockChain({
+      gasOf: sepoliaLike,
+      slotRace: { call: 2, slot, as: 'reverted' },
+    })
+    const result = await submitWriteTier1(plan, withCeiling(ctx, 6_000_000n))
+    expect(result.reused.get(REF.keyAnchor('contentType'))).toBe(slot.uid)
+    expect(result.revertedAttemptTxHashes).toHaveLength(1)
+    // The emission order of L2 after the race: the MIRROR first, in the first part again.
+    const l2 = sent.slice(1, -4)
+    expect(l2[0]?.entries.some((e) => e.schema === SCHEMAS.mirror)).toBe(true)
+    expect(l2[1]?.entries.some((e) => e.schema === SCHEMAS.mirror)).toBe(true)
+  })
+
+  it('real shape — an undecoded custom error (raw estimateGas): the selector on the inner RpcRequestError stops at once', async () => {
+    const { ctx, sent, estimates } = answeringL2([NAMED_REVERT], undefined, 'raw')
+    const err = await submitWriteTier1(buildFileWriteGraph(bytesInput), ctx).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    expect(l2Sizes(estimates)).toEqual([7])
+    // viem did not decode it: no ContractFunctionRevertedError in the chain.
+    expect(revertReason((err as WriteNotSentError).cause)).toBeUndefined()
+  })
+
+  it('a client outside viem: a code-less error (ethers puts a string code there) is halved, not called unanswered', async () => {
+    const { ctx, sent, estimates } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (entries) => {
+        if (entries.some((e) => e.schema === SCHEMAS.mirror)) {
+          throw Object.assign(new Error('missing revert data'), { code: 'CALL_EXCEPTION' })
+        }
+      },
+    })
+    const err = await submitWriteTier1(buildFileWriteGraph(bytesInput), withCeiling(ctx)).catch(
+      (e) => e,
+    )
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    expect(estimates.slice(1).map((e) => e.length)).toEqual([7, 4, 2, 1])
+    expect((err as WriteNotSentError).cause).toBeInstanceOf(GasEstimateFailed)
+    expect(((err as WriteNotSentError).cause as GasEstimateFailed).message).toMatch(
+      /the estimate call failed/,
+    )
+  })
+
+  // bytesInput under sepoliaLike sizes L2 as 7 → 4 + 3: estimate 5 is the 3-record part
+  // again, right before it is sent (the 4 have landed by then).
+  it('a later part is estimated again right before it is sent: a revert then stops it unsent', async () => {
+    const { ctx, sent, estimates } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (_entries, n) => {
+        if (n === 5) {
+          throw new ContractFunctionRevertedError({
+            abi: [],
+            functionName: 'multiAttest',
+            message: 'InvalidTransport()',
+          })
+        }
+      },
+    })
+    const err = await submitWriteTier1(buildFileWriteGraph(bytesInput), withCeiling(ctx)).catch(
+      (e) => e,
+    )
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    const w = err as WriteNotSentError
+    expect(w.layer).toBe(2)
+    expect(estimates.map((e) => e.length)).toEqual([2, 7, 4, 3, 3])
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 4]) // the 3 never went
+    expect(w.landed.size).toBe(2 + 4)
+    expect(w.cause).toBeInstanceOf(ContractFunctionRevertedError)
+  })
+
+  it('a later part that no longer fits when estimated again plans the rest of the layer again', async () => {
+    let call = 0
+    const { ctx, sent, estimates } = makeMockChain({
+      // The re-estimate of the 3-record part (call 5) comes back at 6M a record (18M).
+      gasOf: (e) => (call === 5 ? 6_000_000n : sepoliaLike(e)),
+      estimateHook: (_entries, n) => {
+        call = n
+      },
+    })
+    await submitWriteTier1(buildFileWriteGraph(bytesInput), withCeiling(ctx))
+    // 3 (over) → 2: the part changed, so the remaining 3 are sized again (and fit).
+    expect(estimates.slice(0, 7).map((e) => e.length)).toEqual([2, 7, 4, 3, 3, 2, 3])
+    expect(sent.slice(0, 3).map((l) => l.entries.length)).toEqual([2, 4, 3])
+  })
+
+  it('a later part goes with the gas limit of its fresh estimate, not the stale one', async () => {
+    let call = 0
+    const { ctx, sent } = makeMockChain({
+      // The 3 PROPERTYs were sized at 3.9M; right before sending they estimate 13.5M.
+      gasOf: (e) => (call === 5 ? 4_500_000n : sepoliaLike(e)),
+      estimateHook: (_entries, n) => {
+        call = n
+      },
+    })
+    await submitWriteTier1(buildFileWriteGraph(bytesInput), withCeiling(ctx))
+    expect(sent[2]?.entries).toHaveLength(3)
+    expect(sent[2]?.args.gas).toBe(16_200_000n) // 13.5M × 1.2, not 3.9M × 1.2
+  })
+
+  it('a client outside viem: an EIP-1193-shaped { code: 3, data } revert stops at once as the revert', async () => {
+    // SubmitPublicClient is structural, so a non-viem client can throw the bare JSON-RPC
+    // error object. It carries a code and revert data: a named revert, never halved.
+    const { ctx, sent, estimates } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (entries) => {
+        if (entries.some((e) => e.schema === SCHEMAS.mirror)) {
+          throw Object.assign(new Error('execution reverted: Nope'), { code: 3, data: REASON_DATA })
+        }
+      },
+    })
+    const err = await submitWriteTier1(buildFileWriteGraph(bytesInput), withCeiling(ctx)).catch(
+      (e) => e,
+    )
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    expect(estimates.slice(1).map((e) => e.length)).toEqual([7])
+    expect((err as WriteNotSentError).message).toMatch(/never broadcast/)
   })
 
   it('without a ceiling no gas field is sent (the wallet estimates, as before)', async () => {

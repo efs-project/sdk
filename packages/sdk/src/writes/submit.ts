@@ -84,7 +84,15 @@
  */
 
 import type { Address, Hex, Log, TransactionReceipt } from 'viem'
-import { BaseError, ContractFunctionRevertedError, decodeAbiParameters, parseEventLogs } from 'viem'
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  HttpRequestError,
+  InsufficientFundsError,
+  TimeoutError,
+  decodeAbiParameters,
+  parseEventLogs,
+} from 'viem'
 import { resolveAnchorAbi } from '../chain/abi/indexer.js'
 import {
   HEADROOM_REFUSAL,
@@ -104,6 +112,7 @@ import {
   readabilityGapHelp,
 } from '../reads/readability.js'
 import { type ResolvePublicClient, resolvePathToAnchor } from '../reads/resolve.js'
+import { isAbiRevertData } from '../revert-data.js'
 import { SYSTEM_TAG_PATH } from '../types.js'
 import {
   type FileWriteGraph,
@@ -1391,9 +1400,9 @@ function orderLayerForSplit(atts: readonly PlannedAttestation[]): readonly Plann
  * is over, keep its first half (`ceil(n / 2)`), down to one attestation. A part is
  * never returned with an estimate over {@link MAX_POLICY_ESTIMATE}; a single
  * attestation is returned up to it even when `ceiling` is lower (it cannot be split,
- * and the v1 Explorer sends it too). The same halving the v1 Explorer uses (contracts PR #72); the
- * caller sends this part and calls again on what is left, so later parts are
- * estimated against the state the earlier parts produced.
+ * and the v1 Explorer sends it too). The same halving the v1 Explorer uses (contracts PR #72);
+ * {@link partitionLayer} calls it again on what is left until the whole layer is
+ * sized, and the submitter estimates each later part again right before it is sent.
  *
  * Each candidate's requests are rebuilt by {@link buildLayerRequests}, so the
  * returned `flatRefs` are exactly the part's EAS emission order.
@@ -1448,8 +1457,31 @@ async function leadingPartUnderCeiling(
       const reverted = classifyError(cause).code === 'ContractReverted'
       // A revert that NAMES a reason (a custom error, a reason string, ABI revert data)
       // is the batch's own outcome: halving cannot fix it, and the caller reports it as
-      // the revert (or rebinds a raced slot).
-      if (reverted && revertNamesAReason(cause)) throw new GasEstimateReverted(cause)
+      // the revert (or rebinds a raced slot). That includes a revert the classifier
+      // maps to a specific code (EAS's InvalidSchema is SchemaMismatch, not
+      // ContractReverted): judge it by the decoded revert in the error tree.
+      if ((reverted && revertNamesAReason(cause)) || decodedRevertIn(cause)) {
+        throw new GasEstimateReverted(cause)
+      }
+      // No node answered (an HTTP status such as 429, a timeout, a dropped connection),
+      // or the account cannot pay for the gas: a smaller batch fixes neither, and
+      // halving would only send more requests to a rate-limited endpoint. Stop here:
+      // nothing of this layer's remainder is sent (earlier parts may have landed; the
+      // caller's error carries them).
+      if (!reverted && estimateUnanswered(cause)) {
+        throw new GasEstimateFailed(
+          built.flatRefs,
+          'no RPC endpoint answered the estimate (a rate limit, a timeout or a network failure); try again',
+          cause,
+        )
+      }
+      if (cause instanceof BaseError && cause.walk((e) => e instanceof InsufficientFundsError)) {
+        throw new GasEstimateFailed(
+          built.flatRefs,
+          'the signing account cannot pay for this gas at the current fee; fund it and try again',
+          cause,
+        )
+      }
       // Anything else may be the node refusing to estimate a batch this big: geth's RPC
       // gas cap, a node capping estimates at 2^24 — or such a cap hit inside a resolver
       // call, which reverts the EAS call with EMPTY data. Halve and try again. Only a
@@ -1517,8 +1549,91 @@ function revertNamesAReason(cause: unknown): boolean {
       : undefined
   if (!(revert instanceof ContractFunctionRevertedError)) return true // evidence was text/code
   if (revert.data !== undefined || revert.reason !== undefined) return true
-  const raw: unknown = revert.raw
-  return typeof raw === 'string' && raw.length >= 10 // a 4-byte selector at least
+  return isAbiRevertData(revert.raw) // a selector and whole words, as the classifier judges
+}
+
+/** `true` when the error tree holds a revert with revert BYTES (at least a 4-byte
+ * selector: a custom error or an `Error(string)`), whatever code the classifier gives
+ * it, from viem's error tree or a non-viem client's bare EIP-1474 code-3 error. Not `.reason` alone: viem copies a node's error text there when it has no revert
+ * data (`-32603 "internal error"`), and that is not the contract naming a reason. */
+function decodedRevertIn(cause: unknown): boolean {
+  // EIP-1474 code 3 ("execution reverted") with revert bytes names its reason, wherever
+  // it sits in the chain: the bare JSON-RPC error a client outside viem throws
+  // (SubmitPublicClient is structural), or viem's inner `RpcRequestError` under an
+  // undecoded `ExecutionRevertedError` (a raw `estimateGas`, as #72 found: the selector
+  // is only in that inner error's `.data`).
+  const seen = new Set<unknown>()
+  for (let cur: unknown = cause; cur != null && !seen.has(cur); ) {
+    seen.add(cur)
+    const { code, data } = cur as { code?: unknown; data?: unknown }
+    if (code === 3 && isAbiRevertData(data)) return true
+    cur = (cur as { cause?: unknown }).cause
+  }
+  if (!(cause instanceof BaseError)) return false
+  const revert = cause.walk((e) => e instanceof ContractFunctionRevertedError)
+  if (!(revert instanceof ContractFunctionRevertedError)) return false
+  if (revert.data !== undefined) return true
+  return isAbiRevertData(revert.raw)
+}
+
+/**
+ * `true` when no node answered the estimate: viem reports an HTTP status (a 429, a
+ * 5xx) or a timeout, or the error carries no JSON-RPC code anywhere in its chain (a
+ * dropped connection, or a client outside viem that threw a code-less error). A node
+ * that ANSWERED with an error (a revert, `gas required exceeds allowance`, an internal
+ * error) carries a code and is not this. Note that viem's `fallback` transport keeps
+ * only the LAST endpoint's error, so a revert worded outside viem's
+ * `/execution reverted/` from one endpoint followed by a 429 from the next reads as
+ * unanswered here; partitioning a layer before sending any part of it keeps that safe.
+ */
+/** JSON-RPC "limit exceeded" (EIP-1474), Infura's rate-limit answer. */
+const RATE_LIMIT_RPC_CODE = -32005
+
+function estimateUnanswered(cause: unknown): boolean {
+  // Rate limits arrive as an answer too: since viem 2.52 an HTTP error whose body is
+  // JSON-RPC is returned as that RPC error (Alchemy: HTTP 429 with `code: 429`), and
+  // Infura answers `-32005` (viem's LimitExceededRpcError). Read the whole chain.
+  const seen = new Set<unknown>()
+  let coded = false
+  for (let cur: unknown = cause; cur != null && !seen.has(cur); ) {
+    seen.add(cur)
+    const { code, status } = cur as { code?: unknown; status?: unknown }
+    if (code === 429 || code === RATE_LIMIT_RPC_CODE || status === 429) return true
+    if (typeof code === 'number') coded = true
+    cur = (cur as { cause?: unknown }).cause
+  }
+  // Only viem's own tree is read further: an HTTP status or a timeout, or a viem error
+  // with no JSON-RPC code anywhere (a dropped connection). A client outside viem whose
+  // error carries no numeric code (ethers puts a string code there) proves nothing
+  // either way; it goes the halving way and ends as "the estimate call failed".
+  if (!(cause instanceof BaseError)) return false
+  if (cause.walk((e) => e instanceof HttpRequestError || e instanceof TimeoutError)) return true
+  return !coded
+}
+
+/**
+ * Partition a whole layer's remainder into parts under the ceiling BEFORE any of it is
+ * sent ({@link leadingPartUnderCeiling}, repeated on what is left). Any refusal or
+ * failed estimate throws here, so a layer is never half-sent because a LATER part
+ * could not be estimated. The parts are then sent in order; each part after the first
+ * is estimated AGAIN right before it is sent (the earlier parts have landed by then),
+ * and that estimate is the one it is sent with.
+ */
+async function partitionLayer(
+  remainder: readonly PlannedAttestation[],
+  lookup: RefMap,
+  ceiling: bigint,
+  ctx: SubmitContext,
+): Promise<Awaited<ReturnType<typeof leadingPartUnderCeiling>>[]> {
+  const parts: Awaited<ReturnType<typeof leadingPartUnderCeiling>>[] = []
+  let rest = remainder
+  while (rest.length > 0) {
+    const part = await leadingPartUnderCeiling(rest, lookup, ceiling, ctx)
+    parts.push(part)
+    const inPart = new Set(part.flatRefs)
+    rest = rest.filter((a) => !inPart.has(a.ref))
+  }
+  return parts
 }
 
 /** Internal: a batch's gas estimate REVERTED with evidence. Carries the revert as
@@ -1601,6 +1716,11 @@ export async function submitLayeredTier1(
     // PIN last) so every part is a contiguous slice of it, however the remainder
     // shrinks. Without one, the plan order is kept exactly as before.
     const planned = maxBatchGas !== undefined ? orderLayerForSplit(inLayer) : inLayer
+    // Under a gas ceiling, the layer's parts, all estimated before the first is sent
+    // (partitionLayer). Cleared whenever the remainder changes for any reason other
+    // than a queued part landing (a slot race rebinds an anchor), so it is planned
+    // again, whole, against the new remainder.
+    let queue: Awaited<ReturnType<typeof partitionLayer>> | undefined
 
     // Each pass either lands the layer (or, under a gas ceiling, its next part), or
     // finds at least one planned ANCHOR's slot newly taken, drops it (binding to the
@@ -1627,7 +1747,11 @@ export async function submitLayeredTier1(
         try {
           await ctx.assertChain?.()
           const refs = layerAtts.map((a) => a.ref)
-          return (await claimTakenAnchorSlots(layer, layerAtts, refs, resolved, reused, ctx)) > 0
+          const rebound =
+            (await claimTakenAnchorSlots(layer, layerAtts, refs, resolved, reused, ctx)) > 0
+          // The remainder changed: the queued parts were planned for the old one.
+          if (rebound) queue = undefined
+          return rebound
         } catch {
           return false
         }
@@ -1697,6 +1821,7 @@ export async function submitLayeredTier1(
       // so its reads are chain-checked without adding a guard of its own. A slot
       // found taken is bound to rather than re-minted: rebuild this layer without it.
       if ((await claimTakenAnchorSlots(layer, layerAtts, flatRefs, resolved, reused, ctx)) > 0) {
+        queue = undefined
         continue
       }
 
@@ -1708,15 +1833,58 @@ export async function submitLayeredTier1(
       // parts of THIS layer may have landed). An estimate that reverts because a
       // planned anchor slot was just claimed is the slot race again: rebind and retry.
       if (maxBatchGas !== undefined) {
-        let part: Awaited<ReturnType<typeof leadingPartUnderCeiling>>
-        try {
-          part = await leadingPartUnderCeiling(layerAtts, lookup, maxBatchGas, ctx)
-        } catch (cause) {
-          // A revert the estimate surfaced is reported as the revert itself (as the
-          // no-policy path's simulation revert is), unless the slot race explains it.
+        // A revert an estimate surfaced is reported as the revert itself (as the
+        // no-policy path's simulation revert is), unless the slot race explains it
+        // (then the layer is planned again). Nothing of the remainder is sent.
+        const refused = async (cause: unknown): Promise<void> => {
           const revert = cause instanceof GasEstimateReverted ? cause.cause : undefined
-          if (revert !== undefined && (await slotRaceExplains(revert))) continue
+          if (revert !== undefined && (await slotRaceExplains(revert))) return
           throw new WriteNotSentError(layer, flatRefs, new Map(resolved), revert ?? cause)
+        }
+        let sizedNow = false
+        if (queue === undefined) {
+          try {
+            queue = await partitionLayer(layerAtts, lookup, maxBatchGas, ctx)
+            sizedNow = true
+          } catch (cause) {
+            await refused(cause)
+            continue
+          }
+        }
+        let part = queue.shift()
+        if (
+          part === undefined ||
+          part.flatRefs.some((ref) => !layerAtts.some((a) => a.ref === ref))
+        ) {
+          // Internal invariant: the queue covers exactly the remainder. Never send a part
+          // planned for a different remainder; plan the layer again instead.
+          queue = undefined
+          continue
+        }
+        if (!sizedNow) {
+          // Sized before the earlier parts landed: estimate it again right before it is
+          // sent, as a simulation against the state they produced (a wallet given an
+          // explicit gas limit may not simulate) and for a current gas limit. If it no
+          // longer fits, plan the rest of the layer again.
+          const inPart = new Set(part.flatRefs)
+          let again: Awaited<ReturnType<typeof leadingPartUnderCeiling>>
+          try {
+            again = await leadingPartUnderCeiling(
+              layerAtts.filter((a) => inPart.has(a.ref)),
+              lookup,
+              maxBatchGas,
+              ctx,
+            )
+          } catch (cause) {
+            queue = undefined
+            await refused(cause)
+            continue
+          }
+          if (again.flatRefs.length !== part.flatRefs.length) {
+            queue = undefined
+            continue
+          }
+          part = again
         }
         requests = part.requests
         flatRefs = part.flatRefs
