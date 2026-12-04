@@ -1617,7 +1617,32 @@ describe('submitWriteTier1 — per-chain gas ceiling (maxBatchGas, ADR-0024)', (
     expect(cause.code).toBe('GasCeilingExceeded')
     expect(cause.ref).toBe('mirror:0')
     expect(cause.estimate).toBe(20_000_000n)
-    expect(cause.ceiling).toBe(CEILING)
+    expect(cause.ceiling).toBe(15_978_300n)
+  })
+
+  it('a lone attestation over the split target but inside 5% headroom is sent; one gas over is not', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const mirrorAt = (gas: bigint) =>
+      makeMockChain({ gasOf: (e) => (e.schema === SCHEMAS.mirror ? gas : sepoliaLike(e)) })
+    const at = mirrorAt(15_978_300n)
+    await submitWriteTier1(plan, withCeiling(at.ctx))
+    const mirrorPart = at.sent.find((l) => l.entries.some((e) => e.schema === SCHEMAS.mirror))
+    expect(mirrorPart?.entries).toHaveLength(1)
+    expect(mirrorPart?.args.gas).toBe(16_777_216n)
+
+    const over = mirrorAt(15_978_301n)
+    const err = await submitWriteTier1(plan, withCeiling(over.ctx)).catch((e) => e)
+    expect((err as WriteNotSentError).cause).toBeInstanceOf(GasCeilingExceeded)
+    expect(((err as WriteNotSentError).cause as GasCeilingExceeded).ref).toBe('mirror:0')
+    expect(over.sent).toHaveLength(1) // only L1; nothing of L2
+  })
+
+  it('a split target above the headroom limit still never sends a part over 15,978,300', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ gasOf: () => 9_000_000n })
+    await submitWriteTier1(plan, withCeiling(ctx, 30_000_000n))
+    for (const l of sent) expect(BigInt(l.entries.length) * 9_000_000n <= 15_978_300n).toBe(true)
+    expect(sent.every((l) => l.entries.length === 1)).toBe(true)
   })
 
   it('a failed estimate of several records halves instead of stopping (S1)', async () => {

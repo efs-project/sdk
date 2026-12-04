@@ -11,12 +11,36 @@ import {
 } from 'viem'
 import { sepolia } from 'viem/chains'
 import { describe, expect, it } from 'vitest'
-import { type EfsGasPolicy, GAS_POLICIES, resolveGasPolicy } from '../src/chain/gas-policy.js'
+import {
+  type EfsGasPolicy,
+  GAS_POLICIES,
+  HEADROOM_REFUSAL,
+  MAX_POLICY_ESTIMATE,
+  fitsPolicyHeadroom,
+  policyGasLimit,
+  resolveGasPolicy,
+} from '../src/chain/gas-policy.js'
 import * as chainEntry from '../src/chain/index.js'
 import * as pkg from '../src/index.js'
 import { createEfsClient } from '../src/index.js'
 import { GasCeilingExceeded, WriteNotSentError } from '../src/writes/submit.js'
 import { createMockProvider } from './helpers/mock-eip1193.js'
+
+describe('the single-send headroom rule (shared with contracts PR #72)', () => {
+  it('est × 21 ≤ 2^24 × 20: 15,978,300 is the boundary', () => {
+    expect(MAX_POLICY_ESTIMATE).toBe(15_978_300n)
+    expect(fitsPolicyHeadroom(15_978_300n)).toBe(true)
+    expect(fitsPolicyHeadroom(15_978_301n)).toBe(false)
+    // Sent at the boundary with exactly 2^24 (est × 1.2 is over it, so the cap applies).
+    expect(policyGasLimit(15_978_300n)).toBe(16_777_216n)
+    // At least 5% over the estimate.
+    expect(policyGasLimit(MAX_POLICY_ESTIMATE) * 20n >= MAX_POLICY_ESTIMATE * 21n).toBe(true)
+  })
+
+  it('the shared refusal phrase names the same number', () => {
+    expect(HEADROOM_REFUSAL).toContain(MAX_POLICY_ESTIMATE.toLocaleString('en-US'))
+  })
+})
 
 describe('resolveGasPolicy', () => {
   it('Sepolia has the Explorer numbers (contracts PR #72)', () => {
@@ -78,6 +102,8 @@ describe('resolveGasPolicy', () => {
     expect(chainEntry.resolveGasPolicy).toBe(resolveGasPolicy)
     expect(pkg.GAS_POLICIES).toBe(GAS_POLICIES)
     expect(chainEntry.GAS_POLICIES).toBe(GAS_POLICIES)
+    expect(pkg.MAX_POLICY_ESTIMATE).toBe(MAX_POLICY_ESTIMATE)
+    expect(chainEntry.fitsPolicyHeadroom).toBe(fitsPolicyHeadroom)
     expect(typeof pkg.GasCeilingExceeded).toBe('function')
     expect(typeof pkg.GasEstimateFailed).toBe('function')
   })
@@ -161,13 +187,29 @@ describe('client wiring — write.gasPolicy and the built-in table', () => {
   }
   const LIST = { allowsDuplicates: false, appendOnly: false, targetType: 'any' } as const
 
-  it('Sepolia: the built-in 15M ceiling refuses an over-ceiling attestation before any send', async () => {
+  it('Sepolia: a lone attestation over 15,978,300 is refused before any send', async () => {
     const { efs, provider } = client(11155111, 16_000_000n)
     const err = await efs.lists.create(LIST).catch((e) => e)
     expect(err).toBeInstanceOf(WriteNotSentError)
     expect((err as WriteNotSentError).cause).toBeInstanceOf(GasCeilingExceeded)
-    expect(((err as WriteNotSentError).cause as GasCeilingExceeded).ceiling).toBe(15_000_000n)
+    expect(((err as WriteNotSentError).cause as GasCeilingExceeded).ceiling).toBe(15_978_300n)
     expect(provider.callCount('eth_sendTransaction')).toBe(0)
+  })
+
+  it('Sepolia boundary: a lone attestation at 15,978,300 is sent with 2^24; 15,978,301 is not sent', async () => {
+    const at = client(11155111, 15_978_300n)
+    await at.efs.lists.create(LIST).catch((e) => e)
+    const sends = at.provider.calls.filter((c) => c.method === 'eth_sendTransaction')
+    expect(sends).toHaveLength(1)
+    expect(BigInt((sends[0]?.params[0] as { gas?: string }).gas ?? '0x0')).toBe(16_777_216n)
+
+    const over = client(11155111, 15_978_301n)
+    const err = await over.efs.lists.create(LIST).catch((e) => e)
+    const cause = (err as WriteNotSentError).cause as GasCeilingExceeded
+    expect(cause).toBeInstanceOf(GasCeilingExceeded)
+    expect(cause.estimate).toBe(15_978_301n)
+    expect(cause.message).toContain(HEADROOM_REFUSAL)
+    expect(over.provider.callCount('eth_sendTransaction')).toBe(0)
   })
 
   it('Sepolia: estimates FROM the signer and sends the estimate + 20% as the gas limit', async () => {
@@ -239,7 +281,15 @@ describe('client wiring — write.gasPolicy and the built-in table', () => {
       gasPolicy: { maxBatchGas: 1_000_000n, maxChunkBytes: 9_400 },
     })
     const err = await capped.efs.lists.create(LIST).catch((e) => e)
-    expect(((err as WriteNotSentError).cause as GasCeilingExceeded).ceiling).toBe(1_000_000n)
+    expect(((err as WriteNotSentError).cause as GasCeilingExceeded).ceiling).toBe(15_978_300n)
     expect(capped.provider.callCount('eth_sendTransaction')).toBe(0)
+
+    // maxBatchGas is a split target: one attestation cannot be split, so a lone one
+    // over it but inside the headroom rule is still sent.
+    const lone = client(31337, 5_000_000n, {
+      gasPolicy: { maxBatchGas: 1_000_000n, maxChunkBytes: 9_400 },
+    })
+    await lone.efs.lists.create(LIST).catch((e) => e)
+    expect(lone.provider.callCount('eth_sendTransaction')).toBe(1)
   })
 })

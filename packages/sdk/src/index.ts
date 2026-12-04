@@ -1592,7 +1592,13 @@ export {
   type EfsTransports,
   type EfsViewRevision,
 } from './chain/deployments.js'
-export { GAS_POLICIES, resolveGasPolicy, type EfsGasPolicy } from './chain/gas-policy.js'
+export {
+  GAS_POLICIES,
+  MAX_POLICY_ESTIMATE,
+  fitsPolicyHeadroom,
+  resolveGasPolicy,
+  type EfsGasPolicy,
+} from './chain/gas-policy.js'
 export * from './errors.js'
 export type {
   AccountProfile,

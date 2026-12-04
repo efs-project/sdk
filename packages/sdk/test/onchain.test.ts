@@ -17,6 +17,7 @@ import {
   MAX_SINGLE_CHUNK_BYTES,
   MultiChunkUnsupported,
   OnchainDeployUnconfirmed,
+  OnchainGasCeilingExceeded,
   OnchainGasEstimateFailed,
   OnchainSendUnknown,
   type OnchainStoreContext,
@@ -273,6 +274,35 @@ describe('storeOnchain', () => {
       const { ctx, calls } = policyCtx(() => 14_750_000n) // a full 9,400-byte chunk
       await storeOnchain(new Uint8Array(9_400), ctx)
       expect(calls.map((c) => c.gas)).toEqual([16_777_216n, 16_777_216n])
+    })
+
+    it('headroom boundary: 15,978,300 is sent with 2^24; a chunk at 15,978,301 is not sent', async () => {
+      const at = policyCtx(() => 15_978_300n)
+      await storeOnchain(new Uint8Array(100), at.ctx)
+      expect(at.calls.map((c) => c.gas)).toEqual([16_777_216n, 16_777_216n])
+
+      const over = policyCtx(() => 15_978_301n)
+      const err = await storeOnchain(new Uint8Array(100), over.ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(OnchainGasCeilingExceeded)
+      expect((err as OnchainGasCeilingExceeded).code).toBe('GasCeilingExceeded')
+      expect((err as OnchainGasCeilingExceeded).what).toBe('SSTORE2 chunk')
+      expect((err as OnchainGasCeilingExceeded).estimate).toBe(15_978_301n)
+      expect((err as OnchainGasCeilingExceeded).ceiling).toBe(15_978_300n)
+      expect(over.calls).toHaveLength(0)
+    })
+
+    it('a manager over the headroom limit is not sent, carrying the landed chunk', async () => {
+      let n = 0
+      const { ctx, calls } = policyCtx(() => {
+        n += 1
+        return n === 2 ? 15_978_301n : 1_000_000n
+      })
+      const err = await storeOnchain(new Uint8Array(100), ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(OnchainStoreIncomplete)
+      expect((err as OnchainStoreIncomplete).chunkAddress).toBe(CHUNK_ADDR)
+      expect((err as Error).cause).toBeInstanceOf(OnchainGasCeilingExceeded)
+      expect(((err as Error).cause as OnchainGasCeilingExceeded).what).toBe('chunk manager')
+      expect(calls.map((c) => c.kind)).toEqual(['chunk'])
     })
 
     it('without the flag no gas is sent (the wallet estimates, as before)', async () => {

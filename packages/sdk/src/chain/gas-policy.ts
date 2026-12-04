@@ -32,9 +32,11 @@ import { EfsError } from '../errors.js'
 /** The write limits one chain needs. */
 export type EfsGasPolicy = {
   /**
-   * Highest gas ESTIMATE one `multiAttest` may have. A layer whose estimate is
-   * over it is sent in parts (halved until each part fits, down to single
-   * attestations); a single attestation over it fails closed before anything in
+   * Split target: the highest gas ESTIMATE a `multiAttest` of SEVERAL attestations
+   * may have. A layer whose estimate is over it is sent in parts (halved until each
+   * part fits, down to single attestations). A single attestation is never split:
+   * it is sent when its estimate is at most {@link MAX_POLICY_ESTIMATE} (5% headroom
+   * under 2^24), whatever this value, and otherwise fails closed before anything in
    * its layer is sent (`GasCeilingExceeded`). Each part, and each on-chain store
    * deploy, is sent with an explicit gas limit: its estimate + 20%, at most 2^24
    * ({@link policyGasLimit}), so the wallet does not pad it on its own terms.
@@ -66,13 +68,36 @@ export const MAX_POLICY_GAS_LIMIT = 16_777_216n
  * 20% for drift between estimate and inclusion, never above 2^24. The SDK supplies it
  * itself because a wallet left to estimate pads on its own terms (MetaMask: about
  * 1.5x), which can turn a 15M batch into a ~22.5M limit the wallet may then refuse.
- * With a site-supplied limit the wallet sends it as given. Every batch under a policy
- * is estimated at most `maxBatchGas` (15M on Sepolia), so the limit is at most 2^24.
+ * With a site-supplied limit the wallet sends it as given. Nothing is sent under a
+ * policy unless its estimate is at most {@link MAX_POLICY_ESTIMATE}, so the limit always
+ * leaves at least 5% over the estimate.
  */
 export function policyGasLimit(estimate: bigint): bigint {
   const padded = (estimate * 6n) / 5n
   return padded < MAX_POLICY_GAS_LIMIT ? padded : MAX_POLICY_GAS_LIMIT
 }
+
+/**
+ * The largest gas estimate the SDK sends as ONE transaction under a gas policy:
+ * `estimate × 21 ≤ 2^24 × 20`, i.e. estimate × 1.05 ≤ 2^24 — 15,978,300. Above it the
+ * 2^24 limit would leave under 5% for drift between the estimate and inclusion, and an
+ * out-of-gas revert is mined and paid for. Applies to every single send: a lone
+ * attestation (which cannot be split) and each on-chain store deploy. Same rule and
+ * boundary as the v1 Explorer (contracts PR #72): 15,978,300 is sent with gas 2^24,
+ * 15,978,301 is refused with nothing sent.
+ */
+export const MAX_POLICY_ESTIMATE = (MAX_POLICY_GAS_LIMIT * 20n) / 21n
+
+/** Whether one transaction with this estimate leaves the 5% headroom
+ * {@link MAX_POLICY_ESTIMATE} requires. */
+export function fitsPolicyHeadroom(estimate: bigint): boolean {
+  return estimate * 21n <= MAX_POLICY_GAS_LIMIT * 20n
+}
+
+/** The shared refusal phrase for a single send over {@link MAX_POLICY_ESTIMATE} (the
+ * v1 Explorer uses the same words). */
+export const HEADROOM_REFUSAL =
+  'more than can be sent safely in one transaction: at most 15,978,300 leaves 5% headroom under 2^24'
 
 /** The shortest `maxMirrorUriBytes` a policy may set: the SDK's own on-chain store
  * mirrors as a ~60-byte `web3://` URI, which must always pass. */

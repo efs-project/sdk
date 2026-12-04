@@ -14,4 +14,10 @@ export {
   type EfsContracts,
   type EfsSchemaUIDs,
 } from './deployments.js'
-export { GAS_POLICIES, resolveGasPolicy, type EfsGasPolicy } from './gas-policy.js'
+export {
+  GAS_POLICIES,
+  MAX_POLICY_ESTIMATE,
+  fitsPolicyHeadroom,
+  resolveGasPolicy,
+  type EfsGasPolicy,
+} from './gas-policy.js'

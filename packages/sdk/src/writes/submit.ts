@@ -77,14 +77,21 @@
  * forced into the last part. Parts of a layer never reference each other (symbols
  * only reach STRICTLY earlier layers), so splitting changes no UID threading; it
  * does add a partial-write boundary inside the layer — the `landed` map of any later
- * failure carries the earlier parts. Without `maxBatchGas` nothing here changes: one
- * `multiAttest` per layer and no estimate call.
+ * failure carries the earlier parts. A single attestation is never split: it is sent
+ * when its estimate leaves 5% headroom under 2^24 (`MAX_POLICY_ESTIMATE`, 15,978,300),
+ * and refused with nothing more sent otherwise. Without `maxBatchGas` nothing here
+ * changes: one `multiAttest` per layer and no estimate call.
  */
 
 import type { Address, Hex, Log, TransactionReceipt } from 'viem'
 import { BaseError, ContractFunctionRevertedError, decodeAbiParameters, parseEventLogs } from 'viem'
 import { resolveAnchorAbi } from '../chain/abi/indexer.js'
-import { policyGasLimit } from '../chain/gas-policy.js'
+import {
+  HEADROOM_REFUSAL,
+  MAX_POLICY_ESTIMATE,
+  fitsPolicyHeadroom,
+  policyGasLimit,
+} from '../chain/gas-policy.js'
 import { easAbi, getAttestationAbi } from '../eas/abi.js'
 import { buildMultiAttest } from '../eas/attest.js'
 import { SchemaEncoder } from '../eas/schema-encoder.js'
@@ -229,16 +236,18 @@ export interface SubmitContext {
    */
   readonly assertChain?: () => Promise<void>
   /**
-   * Gas ceiling for ONE `multiAttest` (ADR-0024; from the chain's gas policy,
-   * `chain/gas-policy.ts`). When set, every batch is estimated
+   * Split target for ONE `multiAttest` of several attestations (ADR-0024; from the
+   * chain's gas policy, `chain/gas-policy.ts`). When set, every batch is estimated
    * (`publicClient.estimateContractGas`, as the signing account) before it is
    * sent, and a layer whose estimate is over the ceiling goes out in contiguous
    * parts — halved until each fits, down to single attestations, re-estimated
    * against fresh state after each part lands. The file's placement PIN is always
    * in the LAST part of its layer, so a split layer never makes a file reachable
    * before its binding PINs land. A layer sent in parts is no longer atomic: a
-   * failure in a later part carries the earlier parts in `landed`. A missing
-   * estimate method, a failed estimate, or one attestation over the ceiling stops
+   * failure in a later part carries the earlier parts in `landed`. A single
+   * attestation is sent when its estimate is at most `MAX_POLICY_ESTIMATE`
+   * (15,978,300: 5% headroom under 2^24), whatever this value. A missing estimate
+   * method, a failed estimate, or one attestation over `MAX_POLICY_ESTIMATE` stops
    * the write before anything more in that layer is sent ({@link WriteNotSentError}
    * with a `GasEstimateFailed` / {@link GasCeilingExceeded} cause).
    *
@@ -248,7 +257,7 @@ export interface SubmitContext {
   /**
    * The chain gas policy's longest MIRROR URI in UTF-8 bytes (ADR-0024). Every
    * MIRROR in the plan is checked against it before the FIRST layer is sent: a
-   * MIRROR over it could only fail as {@link GasCeilingExceeded} at its own layer,
+   * MIRROR over it could fail as {@link GasCeilingExceeded} at its own layer,
    * after the DATA it describes had landed. Omitted ⇒ no check.
    */
   readonly maxMirrorUriBytes?: number
@@ -531,10 +540,10 @@ export class WriteSendUnknownError extends EfsError {
 }
 
 /**
- * One attestation's `multiAttest` gas estimate is above the chain's gas-policy
- * ceiling ({@link SubmitContext.maxBatchGas}, ADR-0024): halving cannot make it
- * smaller, and sending it would only fail later — in a wallet that caps the gas
- * limit at 2^24, or on chain. Thrown as the `cause` of a {@link WriteNotSentError}
+ * One attestation's `multiAttest` gas estimate is above `MAX_POLICY_ESTIMATE`
+ * (15,978,300, ADR-0024): halving cannot make it smaller, and its 2^24 gas limit
+ * would leave under 5% for drift between estimate and inclusion — an out-of-gas
+ * revert is mined and paid for. Thrown as the `cause` of a {@link WriteNotSentError}
  * BEFORE anything more in that layer is sent. Typical trigger: a MIRROR whose URI
  * is several KB long (each 32 B of attestation data costs ~111.5k on Sepolia).
  */
@@ -544,11 +553,11 @@ export class GasCeilingExceeded extends EfsError {
   readonly ref: string
   /** Its `multiAttest` gas estimate, alone. */
   readonly estimate: bigint
-  /** The chain's per-transaction ceiling. */
+  /** The most one transaction is sent with: `MAX_POLICY_ESTIMATE` (15,978,300). */
   readonly ceiling: bigint
   constructor(ref: string, estimate: bigint, ceiling: bigint) {
     super(
-      `EFS write: attestation '${ref}' alone needs about ${estimate} gas, above this chain's limit of ${ceiling} gas per transaction. One attestation cannot be split, so it was not sent. Shorten its data (e.g. a shorter mirror URI) or write it on a chain without this limit.`,
+      `EFS write: attestation '${ref}' alone needs about ${estimate} gas — ${HEADROOM_REFUSAL}. One attestation cannot be split, so it was not sent. Shorten its data (e.g. a shorter mirror URI) or write it on a chain without a gas policy.`,
       { code: 'GasCeilingExceeded' },
     )
     this.ref = ref
@@ -1379,7 +1388,10 @@ function orderLayerForSplit(atts: readonly PlannedAttestation[]): readonly Plann
  * The LEADING part of a layer's remainder whose `multiAttest` estimate fits
  * `ceiling` (ADR-0024): estimate the whole remainder (already in
  * {@link orderLayerForSplit} order — the caller fixes it once per layer); while it
- * is over, keep its first half (`ceil(n / 2)`), down to one attestation. The same halving the v1 Explorer uses (contracts PR #72); the
+ * is over, keep its first half (`ceil(n / 2)`), down to one attestation. A part is
+ * never returned with an estimate over {@link MAX_POLICY_ESTIMATE}; a single
+ * attestation is returned up to it even when `ceiling` is lower (it cannot be split,
+ * and the v1 Explorer sends it too). The same halving the v1 Explorer uses (contracts PR #72); the
  * caller sends this part and calls again on what is left, so later parts are
  * estimated against the state the earlier parts produced.
  *
@@ -1388,7 +1400,7 @@ function orderLayerForSplit(atts: readonly PlannedAttestation[]): readonly Plann
  *
  * @throws {GasEstimateFailed} no `estimateContractGas` on the public client, no
  *   resolvable signing account, or an estimate call failed (its error is `cause`).
- * @throws {GasCeilingExceeded} a single attestation is over the ceiling.
+ * @throws {GasCeilingExceeded} a single attestation is over `MAX_POLICY_ESTIMATE`.
  */
 async function leadingPartUnderCeiling(
   remainder: readonly PlannedAttestation[],
@@ -1450,9 +1462,9 @@ async function leadingPartUnderCeiling(
       part = part.slice(0, Math.ceil(part.length / 2))
       continue
     }
-    if (gas <= ceiling) return { ...built, gas }
-    if (part.length === 1 && only !== undefined)
-      throw new GasCeilingExceeded(only.ref, gas, ceiling)
+    const single = part.length === 1 && only !== undefined
+    if ((gas <= ceiling || single) && fitsPolicyHeadroom(gas)) return { ...built, gas }
+    if (single) throw new GasCeilingExceeded(only.ref, gas, MAX_POLICY_ESTIMATE)
     part = part.slice(0, Math.ceil(part.length / 2))
   }
 }

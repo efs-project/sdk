@@ -88,9 +88,11 @@ export type EfsErrorCode =
    * an attacker suppress a trusted attester's redirect). NOT a spec walk status —
    * an SDK resource bound, like MaxLensesExceeded. */
   | 'RedirectScanTruncated'
-  /** One attestation's `multiAttest` gas estimate is above the chain's gas policy
-   * ceiling (ADR-0024), so it cannot be sent in a part of its own. Rides as the
-   * `cause` of a `WriteNotSentError` — nothing in that layer was sent. */
+  /** Under a chain gas policy (ADR-0024), a single send's gas estimate is above
+   * `MAX_POLICY_ESTIMATE` (15,978,300: 5% headroom under 2^24), so it was not sent.
+   * For one attestation (which cannot be split) it rides as the `cause` of a
+   * `WriteNotSentError` — nothing more in that layer was sent; for an on-chain store
+   * deploy it is `OnchainGasCeilingExceeded`. */
   | 'GasCeilingExceeded'
   /** The chain has a gas policy (ADR-0024) but a batch's gas could not be
    * estimated (no `estimateContractGas`, no signing account, or the estimate

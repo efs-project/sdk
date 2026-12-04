@@ -48,7 +48,12 @@
  */
 
 import { type Address, type Hex, encodeDeployData, toHex } from 'viem'
-import { policyGasLimit } from '../chain/gas-policy.js'
+import {
+  HEADROOM_REFUSAL,
+  MAX_POLICY_ESTIMATE,
+  fitsPolicyHeadroom,
+  policyGasLimit,
+} from '../chain/gas-policy.js'
 import { EfsError, classifyError, isDefiniteSendRefusal } from '../errors.js'
 import { EFS_BYTES_STORE_BYTECODE } from './onchain-bytecode.js'
 
@@ -303,7 +308,9 @@ export async function storeOnchain(
   await ctx.assertChain?.()
   const initCode = buildSstore2InitCode(bytes)
   // Under a gas policy, the explicit limit for a deploy: estimated as the signer, then
-  // + 20%, at most 2^24. Undefined without one (the wallet estimates, as before).
+  // + 20%, at most 2^24 — and only when the estimate leaves 5% headroom under 2^24
+  // (MAX_POLICY_ESTIMATE); over it the deploy is refused unsent. Undefined without a
+  // policy (the wallet estimates, as before).
   const deployGas = async (what: string, data: Hex): Promise<{ gas?: bigint }> => {
     if (ctx.explicitGasLimit !== true) return {}
     const estimate = ctx.publicClient.estimateGas
@@ -317,13 +324,14 @@ export async function storeOnchain(
         'no signing account is resolvable (ctx.account, or a wallet client with a bound account)',
       )
     }
+    let gas: bigint
     try {
-      return {
-        gas: policyGasLimit(await estimate.call(ctx.publicClient, { account: signer, data })),
-      }
+      gas = await estimate.call(ctx.publicClient, { account: signer, data })
     } catch (cause) {
       throw new OnchainGasEstimateFailed(what, 'the estimate call failed', cause)
     }
+    if (!fitsPolicyHeadroom(gas)) throw new OnchainGasCeilingExceeded(what, gas)
+    return { gas: policyGasLimit(gas) }
   }
   const chunkGas = await deployGas('SSTORE2 chunk', initCode)
   let chunkTx: Hex
@@ -367,7 +375,8 @@ export async function storeOnchain(
       }),
     )
   } catch (cause) {
-    // PRE-send guard failures (abort / chain drift / a failed gas estimate) are
+    // PRE-send guard failures (abort / chain drift / a failed gas estimate / a
+    // headroom refusal) are
     // definitively never-broadcast — the confident "wrap the existing chunk" recovery holds.
     throw new OnchainStoreIncomplete(chunkAddress, chunkTx, cause)
   }
@@ -538,6 +547,31 @@ export class OnchainGasEstimateFailed extends EfsError {
       },
     )
     this.what = what
+  }
+}
+
+/** Under a chain gas policy (ADR-0024), a storage deploy's gas estimate is above
+ * `MAX_POLICY_ESTIMATE` (15,978,300): its 2^24 gas limit would leave under 5% for
+ * drift between estimate and inclusion, and an out-of-gas revert is mined and paid
+ * for. The deploy was NOT sent. For the SSTORE2 chunk nothing was sent at all; for
+ * the chunk manager it arrives as the `cause` of {@link OnchainStoreIncomplete},
+ * which carries the landed chunk. Same rule as the v1 Explorer (contracts PR #72). */
+export class OnchainGasCeilingExceeded extends EfsError {
+  override name = 'OnchainGasCeilingExceeded'
+  /** Which deploy: `'SSTORE2 chunk'` or `'chunk manager'`. */
+  readonly what: string
+  /** Its gas estimate. */
+  readonly estimate: bigint
+  /** The most one transaction is sent with: `MAX_POLICY_ESTIMATE`. */
+  readonly ceiling: bigint
+  constructor(what: string, estimate: bigint) {
+    super(
+      `EFS write: the on-chain ${what} deploy needs about ${estimate} gas — ${HEADROOM_REFUSAL}. The deploy was NOT sent. Store fewer bytes on chain (a smaller \`maxChunkBytes\`) or use a mirror.`,
+      { code: 'GasCeilingExceeded' },
+    )
+    this.what = what
+    this.estimate = estimate
+    this.ceiling = MAX_POLICY_ESTIMATE
   }
 }
 
