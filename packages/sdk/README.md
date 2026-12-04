@@ -2,7 +2,7 @@
 
 TypeScript SDK for the **Ethereum File System (EFS)** — read and write an on-chain filesystem built on EAS attestations.
 
-> **Status: pre-1.0, unpublished.** The read/write core (fetch + verify + lens-scoped resolution, single-file write, folder listing with directory filtering, folder Overviews) is implemented; a few surfaces (`fs.preview`, one-signature `efs.batch`, `efs.sorts`, the `fetch`/`verifier` client options) still throw `NotImplemented` — see the lists under the quickstart. See [`docs/specs/overview.md`](../../docs/specs/overview.md) for how it works and [`docs/adr/`](../../docs/adr) for decisions.
+> **Status: pre-1.0, unpublished.** The read/write core (fetch + verify + lens-scoped resolution, single-file write, folder listing with directory filtering, folder Overviews) is implemented; a few surfaces (`fs.preview`, one-signature `efs.batch`, `efs.sorts`, the `fetch`/`verifier` client options) still throw `NotImplemented` — see the full list under the quickstart. See [`docs/specs/overview.md`](../../docs/specs/overview.md) for how it works and [`docs/adr/`](../../docs/adr) for decisions.
 
 ## Install
 
@@ -62,7 +62,7 @@ const json = efs.toJSON(meta) // == JSON.stringify(meta, jsonReplacer)
 
 > **Implemented:** `efs.fs.read`/`readText`/`readBytes`/`readJson`, `locate`, `info`, `exists`, `list` (including `list({ excludes })` directory filtering, ADR-0011), `write`, `overview`/`setOverview` (folder READMEs); `efs.lenses`, `efs.eas`, `efs.raw`, the off-chain fetch/mirror engine, content hashing, and the deployments registry.
 >
-> **Coming (throws `NotImplemented` with a workaround today):** `efs.fs.preview` (write cost estimate), `efs.batch` (one-signature multi-write — call `fs.write` per file for now), and `efs.sorts` (until the SORT_INFO schema is frozen and deployed).
+> **Coming (throws `NotImplemented` with a workaround today):** `efs.fs.preview` (write cost estimate), `efs.batch` (one-signature multi-write — call `fs.write` per file for now), and `efs.sorts` (until the SORT_INFO schema is frozen and deployed). Also refused for now: `fs.write`'s `resume` (retry a partial write as a fresh write) and an `author` other than the connected account; the `fetch` and `verifier` client options; and the `snapshotReadSource` / `indexerReadSource` factories (use the default chain read source).
 
 **Networks:** Sepolia is the only built-in deployment. A default `fs.write` stores small files on-chain (up to 16 KB automatically; pass `storage: 'onchain'` to go up to about 24 KB) and takes several wallet confirmations per file; larger files need a mirror you host (`mirrors: ['ipfs://…']`). Reads take gateway lists per call: `ipfsGateways`, `arweaveGateways`, and `swarmGateways` for Swarm `bzz://` mirrors (opt-in, no default; see `docs/specs/content-hash.md`).
 
