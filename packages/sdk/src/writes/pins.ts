@@ -26,7 +26,7 @@ import { EfsError } from '../errors.js'
 import { read } from '../reads/context.js'
 import type { ReadPublicClient } from '../reads/context.js'
 import { ZERO_UID } from '../reads/context.js'
-import { hasActiveMirror } from '../reads/mirror-scan.js'
+import { readabilityAddresses, readabilityGap, readabilityGapHelp } from '../reads/readability.js'
 import type { WriteReceipt } from '../types.js'
 import { type EdgeSubmitContext, submitEdgePlan } from './edge-submit.js'
 import { buildPlacementPinPlan } from './edge.js'
@@ -142,19 +142,15 @@ export function makePinsNs(deps: PinsNsDeps): PinsNs {
       // READABILITY proof (r3741250932) — same rule as the hardlink gate:
       // authorship + schema still admit a BARE self-authored DATA (raw EAS
       // verbs, or all mirrors since revoked), whose placement confirms and then
-      // fails every read() with AllMirrorsFailed. Require >=1 ACTIVE mirror
-      // authored by the connected account, scanning raw-count-bounded filtered
-      // windows (the reads/mirror-scan.ts InvalidOffset boundary) with a
-      // first-hit exit.
-      const mirrored = await hasActiveMirror(
-        pc,
-        { indexer: dep.contracts.indexer, mirrorSchema: dep.schemas.mirror },
-        dataUID,
-        ctx.attester,
-      )
-      if (!mirrored) {
+      // fails every read() with AllMirrorsFailed. The SHARED predicate requires
+      // >=1 ACTIVE mirror (raw-count-bounded newest-window scan, first-hit exit)
+      // AND a well-formed contentHash, both authored by the connected account:
+      // without the hash the placement reads back only with verify:false (the
+      // default strict reads throw MissingContentHash).
+      const gap = await readabilityGap(pc, readabilityAddresses(dep), dataUID, ctx.attester)
+      if (gap !== undefined) {
         throw new EfsError(
-          `efs.graph.pins.place: the DATA ${dataUID} has NO active mirror authored by ${ctx.attester} — the placement would confirm but every read() fails AllMirrorsFailed. Attest a mirror via efs.mirrors.add (or publish via fs.write), then place.`,
+          `efs.graph.pins.place: the placement would confirm but never be readable by default — ${readabilityGapHelp(gap, dataUID, ctx.attester)}. (fs.write attests both.)`,
           { code: 'InvalidArgument' },
         )
       }
