@@ -16,7 +16,31 @@ Known issues and deferred work, found while doing other work. Each item says whe
 
 ## Fast
 
-- **About 18 `eth_chainId` calls per transaction.** Two full end-to-end runs on the Humanode-like local chain (51 transactions) made 898 `eth_chainId` calls out of about 1,900 RPC calls in total, all from the per-call chain guard in `index.ts`. `chainGuardedPublicClient` checks before and after every `readContract`, `getCode` and `getEnsAddress`, `assertWriteChain` probes the wallet and the public client, and `liveDeployment` adds one per read. Fix: cache the chain id per client and invalidate it on the provider's `chainChanged`, so reads, including planning reads, stay guarded with far fewer calls. Keep the drift guarantees that ADR-0014 and the `index.ts` comments describe.
+- **`eth_chainId` makes up about half of all RPC calls (HELD: the PM ruled 2026-12-04 to leave the guard as it is; correct, then easy, then fast).**
+  - **Evidence.** Two Humanode-like local runs (51 transactions) made 898 `eth_chainId` calls out of about 1,900. The v1→v2 migration inventory on Sepolia made 2,582 alongside 1,182 `eth_call`.
+  - **Where the calls come from.** One per read op, from `liveDeployment()` in `index.ts`. Two per `readContract`, `getCode` and `getEnsAddress`: `chainGuardedPublicClient` checks before the call and again after it resolves. Writes add `assertWriteChain` probes.
+  - **Under multicall,** many `readContract`s share one `eth_call`, but each still makes its own two checks. Hence about 2.2 per `eth_call`.
+  - **Measured** with a counting fake `publicClient` through `createEfsClient`, confirmed over a real viem client:
+
+    | Read | `readContract` | `eth_chainId` |
+    |---|---|---|
+    | `fs.info`, absent, 2 segments | 2 | 5 |
+    | `fs.exists`, absent | 3 | 7 |
+    | `mirrors.list`, 1 attester | 1 | 3 |
+    | `props.get` | 1 | 3 |
+
+  - **Do not cache the chain id per client.** A cached value never sees a wallet switch networks, so the guard would fail open and accept wrong-chain data as deployment-chain data. Invalidating on `chainChanged` does not fix it either: the event arrives after the switch, and reads in that gap go unchecked. Today's post-check narrows the gap to one in-flight request.
+  - **Design, if it is ever wanted (A+B).** It stays fail-closed, cuts 2 per read to about 1 per `eth_call`, and would have taken the inventory from about 2,582 to about 1,200.
+    - *(A) Reads keep only the post-check, and run it on failure too.* For a read only the result matters. A check after the response catches a switch before or during the call. On a mismatch, throw `WrongChain` and discard the result. On a failed read, check the chain before rethrowing, so a call that reverted or failed to decode on the wrong chain surfaces as `WrongChain`, not as the revert. The only cost: a read request can reach the wrong chain, with no side effects. Writes keep both checks.
+    - *(B) Share one post-check across reads that complete together.* A single `eth_chainId` sent after every read in a multicall batch has completed proves the chain for all of them. A read that completes after that check was sent needs its own.
+    - *Tests it needs* (its own PR, expert review, mutation tests on drift):
+      1. a switch before the call;
+      2. a switch during the call;
+      3. a switch that makes the read revert or fail to decode (must be `WrongChain`);
+      4. ENS through `identity()`;
+      5. `getCode` (the web3:// chunk read);
+      6. a batch where one read completes after the shared check was sent (it gets its own check).
+  - **Today's mitigation.** A caller who builds their own viem client with `http(url, { batch: true })` gets these checks sent in the same HTTP requests as other concurrent calls. That means fewer round trips, not fewer RPC calls; providers that bill per call still count each one. The `provider` (EIP-1193) form cannot batch this way.
 - **The 8 KiB multicall batch has not been measured on a live node.** The SDK-built client batches reads with an 8,192-byte multicall budget (PR #16). The worst listing aggregate (9 calls, 20 lenses) is estimated at about 14M gas, under Geth's default 50M `eth_call` cap. Measure it on live Sepolia, read-only.
 
 ## Repo and CI

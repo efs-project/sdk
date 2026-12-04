@@ -27,6 +27,10 @@ const efs = createEfsClient({
   account, // the signing address; omit for a read-only client
 })
 // (viem-native callers can pass `{ publicClient, walletClient }` instead.)
+// Every read checks the live chain id before and after its call, so a wallet that
+// switches networks fails closed (`WrongChain`). With your own viem client,
+// `http(url, { batch: true })` sends those `eth_chainId` checks in the same HTTP
+// requests as the reads (fewer round trips; each is still one RPC call).
 
 // Read a file in one line. `read*` verbs fetch + verify the bytes; the fail-closed
 // sugar (`readText`/`readBytes`/`readJson`) throws on a contentHash mismatch.
