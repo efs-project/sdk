@@ -12,6 +12,7 @@ Known issues and deferred work, found while doing other work. Each item says whe
   - *Paging, option A (recommended): count from the oldest end and bind the cursor.* The child set is append-only, so an offset from the oldest end never shifts. New children land after the cursor and show on a later page or a fresh listing, at the cost of oldest-first page order, or reverse within a page only. Encode (folder, lens, filter) in the cursor and refuse a mismatch, like v2.
   - *Paging, option B: keep newest-first and document it.* Pages may repeat an entry under concurrent writes; callers dedupe by `anchorUID`. Cheapest, and honest, but it pushes the work onto every caller.
   - *Paging, option C: resume after the last anchor UID seen.* Needs a position-by-UID lookup the v1 indexer does not offer, so it costs a scan. Not recommended.
+- **No structured way to read a revert's reason (an API addition, small).** The SDK's error messages show a revert's `Error(string)` reason only as its length (`<string, N chars>`, the #24 rule: node and contract text can echo a caller's URI with credentials), and keep the full reason on `.cause`. An app that decides to show it, like the Explorer, has to walk viem's error tree itself. Add an exported accessor, for example `revertReasonOf(err)`, returning the decoded reason string or custom-error name (or `undefined`) from any SDK write or estimate error. The message stays as it is. Agreed with the PM on 2026-12-04, during the #21 review of #72's items.
 
 ## Fast
 
