@@ -23,6 +23,7 @@ import { attestedEventAbi } from '../src/eas/abi.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
 import { EfsError } from '../src/errors.js'
+import { identity, lens } from '../src/lenses/resolve.js'
 import type { EdgeSubmitContext } from '../src/writes/edge-submit.js'
 import { EDGE_REF, buildMirrorPlan, validateMirrorUri } from '../src/writes/edge.js'
 import { makeMirrorsNs, resolveMirrorTransport } from '../src/writes/mirrors.js'
@@ -819,5 +820,83 @@ describe('makeMirrorsNs', () => {
     })
     const out = await mirrors.list(DATA, { lens: [A, B] })
     expect(out.map((m) => m.uri)).toEqual(['ipfs://A', 'ipfs://B'])
+  })
+
+  // The v1→v2 migration prototype passed a Lens here, as fs.* take, and got
+  // "TypeError: attesters.map is not a function".
+  function mirrorsReading(scans: Address[]) {
+    return makeMirrorsNs({
+      getDeployment: () => deployment,
+      publicClient: makeReadClient((fn, args) => {
+        if (fn === 'getReferencingBySchemaAndAttesterCount') return 1n
+        if (fn === 'getDataMirrors') {
+          if ((args[2] as bigint) !== 0n) return []
+          const who = args[1] as Address
+          scans.push(who)
+          return [
+            {
+              uid: uid(0xa1),
+              transportDefinition: IPFS_TRANSPORT,
+              uri: `ipfs://${who}`,
+              attester: who,
+              timestamp: 1n,
+            },
+          ]
+        }
+        return uid(0)
+      }) as never,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => ATTESTER,
+      revoke: async () => uid(0),
+    })
+  }
+
+  it('list accepts a Lens (lens(), identity()), as fs.* do, and keeps its order', async () => {
+    const A = addr(0x1)
+    const B = addr(0x2)
+    const scans: Address[] = []
+    const mirrors = mirrorsReading(scans)
+    const out = await mirrors.list(DATA, { lens: lens([B, A]) })
+    expect(out.map((m) => m.attester)).toEqual([B, A])
+    expect(scans).toEqual([B, A])
+    expect((await mirrors.list(DATA, { lens: identity(A) })).map((m) => m.attester)).toEqual([A])
+  })
+
+  it('list refuses a non-Lens object with InvalidArgument before any read', async () => {
+    const scans: Address[] = []
+    const err = await mirrorsReading(scans)
+      .list(DATA, { lens: { resolve: 1 } as never })
+      .catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(EfsError)
+    expect((err as EfsError).code).toBe('InvalidArgument')
+    expect(scans).toEqual([])
+  })
+
+  it('list surfaces a failed ENS lookup in identity() typed, as fs.* do (ADR-0007)', async () => {
+    const mirrors = makeMirrorsNs({
+      getDeployment: () => deployment,
+      publicClient: {
+        ...makeReadClient(() => uid(0)),
+        getEnsAddress: async () => {
+          throw new TypeError('ens resolver exploded')
+        },
+      } as never,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => ATTESTER,
+      revoke: async () => uid(0),
+    })
+    const err = await mirrors.list(DATA, { lens: identity('alice.eth') }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(EfsError)
+  })
+
+  it('list with no lens and no connected attester is LensRequired', async () => {
+    const mirrors = makeMirrorsNs({
+      getDeployment: () => deployment,
+      publicClient: makeReadClient(() => uid(0)) as never,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => undefined,
+      revoke: async () => uid(0),
+    })
+    await expect(mirrors.list(DATA)).rejects.toMatchObject({ code: 'LensRequired' })
   })
 })

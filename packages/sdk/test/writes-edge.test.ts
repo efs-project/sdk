@@ -24,6 +24,7 @@ import { hashContent } from '../src/content/hash.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
+import { lens } from '../src/lenses/resolve.js'
 import { type EdgeSubmitContext, submitEdgePlan } from '../src/writes/edge-submit.js'
 import {
   DEFAULT_TAG_WEIGHT,
@@ -652,6 +653,58 @@ describe('makeTagsNs', () => {
     const out = await tags.list(TARGET, DEF, { lens: [A, B] })
     expect(out).toEqual([{ attester: A, weight: 3n }])
   })
+
+  // The v1→v2 migration prototype passed a Lens here, as fs.* take, and got a raw
+  // TypeError ("attesters.map is not a function").
+  function tagsReading(reads: Address[]) {
+    return makeTagsNs({
+      getDeployment: () => deployment,
+      publicClient: makeReadClient((fn, args) => {
+        if (fn === 'getActiveTagWeight') {
+          reads.push(args[0] as Address)
+          return [true, 1n]
+        }
+        return uid(0)
+      }) as never,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => ATTESTER,
+      revoke: async () => uid(0),
+    })
+  }
+
+  it('list accepts a Lens, as fs.* do, and keeps its order', async () => {
+    const A = addr(0x1)
+    const B = addr(0x2)
+    const reads: Address[] = []
+    const out = await tagsReading(reads).list(TARGET, DEF, { lens: lens([B, A]) })
+    expect(out.map((t) => t.attester)).toEqual([B, A])
+    expect(reads).toEqual([B, A])
+  })
+
+  it('list refuses a non-Lens object with InvalidArgument before any read', async () => {
+    const reads: Address[] = []
+    const err = await tagsReading(reads)
+      .list(TARGET, DEF, { lens: {} as never })
+      .catch((e: unknown) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(reads).toEqual([])
+  })
+
+  it('list checks an address list as a Lens: duplicates dropped, bad entries and over-cap refused', async () => {
+    const A = addr(0x1)
+    const reads: Address[] = []
+    const tags = tagsReading(reads)
+    await tags.list(TARGET, DEF, { lens: [A, A] })
+    expect(reads).toEqual([A])
+    await expect(tags.list(TARGET, DEF, { lens: ['0x1234' as Address] })).rejects.toMatchObject({
+      code: 'InvalidArgument',
+    })
+    const many = Array.from({ length: 21 }, (_, i) => addr(i + 1))
+    await expect(tags.list(TARGET, DEF, { lens: many })).rejects.toMatchObject({
+      code: 'MaxLensesExceeded',
+    })
+    expect(reads).toEqual([A])
+  })
 })
 
 // ── props namespace ─────────────────────────────────────────────────────────────
@@ -862,6 +915,60 @@ describe('makePropsNs', () => {
     })
     expect(await props.get(DATA, KEY)).toBe(VALUE)
     expect(await props.get(DATA, 'missing')).toBeUndefined()
+  })
+
+  // props took only an Address; a Lens (as fs.* take) reached the chain as an object.
+  function propsReading(pinReads: Address[]) {
+    return makePropsNs({
+      getDeployment: () => deployment,
+      publicClient: makeReadClient(() => uid(0)) as never,
+      readContext: () =>
+        ({
+          publicClient: makeReadClient((fn, args) => {
+            if (fn === 'resolveAnchor') return args[1] === KEY ? KEY_ANCHOR : uid(0)
+            if (fn === 'getActivePinTarget') {
+              pinReads.push(args[1] as Address)
+              return args[0] === KEY_ANCHOR ? PROP_UID : uid(0)
+            }
+            if (fn === 'getAttestation') return { data: propEnc.encodeData([VALUE]) }
+            return uid(0)
+          }),
+          deployment,
+          account: ATTESTER,
+        }) as never,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => ATTESTER,
+    })
+  }
+
+  it('get accepts a Lens of one attester and reads under it', async () => {
+    const OTHER = addr(0xb0b)
+    const pinReads: Address[] = []
+    expect(await propsReading(pinReads).get(DATA, KEY, { lens: lens(OTHER) })).toBe(VALUE)
+    expect(pinReads).toEqual([OTHER])
+  })
+
+  it('get and list refuse a Lens of several attesters: they read one', async () => {
+    const pinReads: Address[] = []
+    const props = propsReading(pinReads)
+    const two = { lens: lens([addr(1), addr(2)]) }
+    await expect(props.get(DATA, KEY, two)).rejects.toMatchObject({ code: 'InvalidArgument' })
+    await expect(props.list(DATA, two)).rejects.toMatchObject({ code: 'InvalidArgument' })
+    expect(pinReads).toEqual([])
+  })
+
+  it('get and list refuse a non-Lens object with InvalidArgument before any read', async () => {
+    const pinReads: Address[] = []
+    const props = propsReading(pinReads)
+    for (const bad of [{}, [addr(1), addr(2)], 7]) {
+      await expect(props.get(DATA, KEY, { lens: bad as never })).rejects.toMatchObject({
+        code: 'InvalidArgument',
+      })
+      await expect(props.list(DATA, { lens: bad as never })).rejects.toMatchObject({
+        code: 'InvalidArgument',
+      })
+    }
+    expect(pinReads).toEqual([])
   })
 
   it('list enumerates key-ANCHORs, decodes names, reads values', async () => {

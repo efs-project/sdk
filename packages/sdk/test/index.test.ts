@@ -10,7 +10,7 @@ import {
 } from 'viem'
 import { sepolia } from 'viem/chains'
 import { describe, expect, it } from 'vitest'
-import { IndexSendUnknown, IndexUnconfirmed } from '../src/errors.js'
+import { EfsError, IndexSendUnknown, IndexUnconfirmed } from '../src/errors.js'
 import {
   DeploymentNotFound,
   type Lens,
@@ -427,6 +427,18 @@ describe('lenses', () => {
       resolve: async () => ['0xnothex' as Address],
     }
     await expect(resolveLens(bad, {})).rejects.toThrow(/not a valid 20-byte address/)
+  })
+
+  it('refuses a non-Lens input with InvalidArgument, never a raw TypeError', async () => {
+    // The type says Lens | Address, but a JS caller can pass anything. An address list
+    // used to reach `.resolve` and die as "l.resolve is not a function".
+    for (const bad of [[addr(1)], {}, { resolve: 'no' }, null, 42]) {
+      const err = await resolveLens(bad as never, {}).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(EfsError)
+      expect((err as EfsError).code).toBe('InvalidArgument')
+    }
+    // An array gets the hint to wrap it.
+    await expect(resolveLens([addr(1)] as never, {})).rejects.toThrow(/lens\(\[\.\.\.\]\)/)
   })
 })
 

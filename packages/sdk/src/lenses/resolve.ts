@@ -91,6 +91,20 @@ export async function resolveLens(
   input: Lens | Address,
   ctx: LensContext,
 ): Promise<readonly Address[]> {
-  const l = typeof input === 'string' ? lens(input) : input
-  return finalize(await l.resolve(ctx))
+  if (typeof input === 'string') return finalize(await lens(input).resolve(ctx))
+  // The type says Lens | Address, but a JS caller can pass anything (an address list,
+  // a bare object): refuse it typed rather than as a TypeError from inside a read.
+  if (
+    input === null ||
+    typeof input !== 'object' ||
+    typeof (input as Partial<Lens>).resolve !== 'function'
+  ) {
+    throw new EfsError(
+      `EFS lens: expected a Lens (lens(), identity()) or one address, got ${
+        Array.isArray(input) ? 'an array (wrap a list with lens([...]))' : typeof input
+      }.`,
+      { code: 'InvalidArgument' },
+    )
+  }
+  return finalize(await input.resolve(ctx))
 }

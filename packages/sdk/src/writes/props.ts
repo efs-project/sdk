@@ -28,6 +28,8 @@ import { easAbi } from '../eas/abi.js'
 import { SchemaEncoder } from '../eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../eas/schemas.js'
 import { EfsError } from '../errors.js'
+import { singleLensAttester } from '../lenses/input.js'
+import type { Lens } from '../lenses/resolve.js'
 import { decodeName, encodeName } from '../names/segment.js'
 import {
   type ReadContext,
@@ -49,8 +51,10 @@ import { buildPropertyPlan } from './edge.js'
 export const MAX_PROPERTY_SCAN = 1024n
 
 export interface PropReadOptions {
-  /** The attester whose bound value(s) to read. Defaults to the connected attester. */
-  lens?: Address
+  /** The attester whose bound value(s) to read: one address, or a {@link Lens} that
+   * resolves to exactly one (these reads key on one attester; a wider lens is
+   * `InvalidArgument`). Defaults to the connected attester. */
+  lens?: Lens | Address
   /**
    * `list` only — cap the number of RAW key-ANCHOR rows scanned under the DATA
    * (default {@link MAX_PROPERTY_SCAN}). Key anchors are attester-independent
@@ -109,14 +113,8 @@ export interface PropsNsDeps {
 
 /** Construct the `efs.props` namespace bound to a client's deps. */
 export function makePropsNs(deps: PropsNsDeps): PropsNs {
-  const lensAttester = (lens: Address | undefined): Address => {
-    const a = lens ?? deps.attester()
-    if (a === undefined)
-      throw new EfsError('efs.props: no lens supplied and no connected attester.', {
-        code: 'LensRequired',
-      })
-    return a
-  }
+  const lensAttester = (lens: Lens | Address | undefined, verb: string): Promise<Address> =>
+    singleLensAttester(verb, lens, deps.attester, { publicClient: deps.publicClient as never })
 
   return {
     set: async (dataUID, key, value) => {
@@ -163,7 +161,7 @@ export function makePropsNs(deps: PropsNsDeps): PropsNs {
     },
 
     get: async (dataUID, key, opts) => {
-      const attester = lensAttester(opts?.lens)
+      const attester = await lensAttester(opts?.lens, 'efs.props.get')
       // Reuse the read engine's reserved/custom property reader (same lookup for any
       // key: resolveAnchor(dataUID, key, PROPERTY) → getActivePinTarget → decode value).
       const prop = await readReservedProperty(
@@ -182,7 +180,7 @@ export function makePropsNs(deps: PropsNsDeps): PropsNs {
       // Guard against a chain switch between resolving `dep` and the enumeration reads below
       // (TOCTOU). The per-key value reads use `readContext` (already guarded client-side).
       const pc = deps.guardReadClient?.(dep.chainId) ?? deps.publicClient
-      const attester = lensAttester(opts?.lens)
+      const attester = await lensAttester(opts?.lens, 'efs.props.list')
 
       // Enumerate the key-ANCHORs under the DATA typed as PROPERTY (each property key is
       // a child anchor whose `forSchema = PROPERTY_SCHEMA_UID`) via the CANONICAL,

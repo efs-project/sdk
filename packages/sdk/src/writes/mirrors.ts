@@ -32,6 +32,8 @@
 import type { Address, Hex } from 'viem'
 import type { EfsDeployment } from '../chain/deployments.js'
 import { EfsError } from '../errors.js'
+import { graphLensAttesters } from '../lenses/input.js'
+import type { Lens } from '../lenses/resolve.js'
 import {
   summarizeUri,
   transportAnchorSegment,
@@ -66,10 +68,11 @@ export interface MirrorAddOptions {
 /** Options for {@link MirrorsNs.list} (lens-scoped, like the other reads). */
 export interface MirrorListOptions {
   /** The attester(s) whose active mirrors to read. A single `Address` (the common
-   * case) or an ordered list. Defaults to the connected attester. Lens-scoped on-chain:
+   * case), an ordered list, or a {@link Lens} (`lens()`, `identity()`), as `fs.*` take.
+   * Defaults to the connected attester. Lens-scoped on-chain:
    * only the named attester's mirrors are returned, so a foreign attester's mirror can
    * never surface under someone else's lens (ADR-0056 / overview load-bearing invariants). */
-  lens?: Address | readonly Address[]
+  lens?: Lens | Address | readonly Address[]
 }
 
 /** One active MIRROR on a DATA, scoped to the attester who placed it. Mirrors the
@@ -195,18 +198,6 @@ export interface MirrorsNsDeps {
 
 /** Construct the `efs.mirrors.*` namespace bound to a client's deps. */
 export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
-  const lensList = (lens: MirrorListOptions['lens']): readonly Address[] => {
-    if (lens === undefined) {
-      const me = deps.attester()
-      if (me === undefined)
-        throw new EfsError('efs.mirrors: no lens supplied and no connected attester.', {
-          code: 'LensRequired',
-        })
-      return [me]
-    }
-    return typeof lens === 'string' ? [lens] : lens
-  }
-
   return {
     add: async (dataUID, opts) => {
       const ctx = deps.submitContext()
@@ -241,7 +232,9 @@ export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
       const dep = await (deps.liveDeployment ?? deps.getDeployment)()
       // Guard against a chain switch between resolving `dep` and the reads below (TOCTOU).
       const pc = deps.guardReadClient?.(dep.chainId) ?? deps.publicClient
-      const attesters = lensList(opts?.lens)
+      const attesters = await graphLensAttesters('efs.mirrors.list', opts?.lens, deps.attester, {
+        publicClient: pc as never,
+      })
       // One lens-scoped scan per attester (independent → multicall coalescing). Each
       // scan pages through `getDataMirrors` until a short window (end of list) or the
       // 500-row cap. The on-chain read is already revoked-excluded + attester-scoped.
