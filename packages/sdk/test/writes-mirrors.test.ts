@@ -415,8 +415,8 @@ describe('resolveMirrorTransport', () => {
       'ftp://nowhere',
       undefined,
     ).catch((e: unknown) => e)
-    expect((err as { code?: string }).code).not.toBe('MissingTransport')
     expect((err as { code?: string }).code).toBe('RpcError')
+    expect((err as { cause?: unknown }).cause).toBe(nodeDown) // the real cause is kept
   })
 
   it('a WrongChain from the guarded client surfaces as itself, not MissingTransport', async () => {

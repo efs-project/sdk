@@ -74,7 +74,9 @@ function schemeOf(uri: string): string {
  * The on-chain fallback is what makes the default `web3://` write usable on a deployment
  * whose `transports` map isn't seeded (e.g. the built-in Sepolia entry).
  *
- * @throws {EfsError} `MissingTransport` when none of the three sources has one.
+ * @throws {EfsError} `MissingTransport` when none of the three sources has one (the
+ *   on-chain `/transports/<segment>` anchor is absent).
+ * @throws {EfsError} `RpcError`, `WrongChain`, … when the anchor lookup's reads fail.
  */
 /** Validate + canonicalize a transport UID BEFORE it can gate irreversible work
  * (r3741115241): on the default no-mirror path the resolved transport rides into
@@ -156,6 +158,8 @@ async function transportDefinitionFor(
  * @throws {EfsError} `InvalidArgument` when `opts.mirrors` is supplied but empty.
  * @throws {EfsError} `InvalidArgument` when `opts.contentType` is not a media type.
  * @throws {EfsError} `MissingTransport` when no transport-definition anchor exists.
+ * @throws {EfsError} `RpcError`, `WrongChain`, … when the transport lookup's reads fail
+ *   (before anything is sent).
  * @throws {PayloadTooLarge} no mirrors + over the auto-cap + no `storage` override.
  * @throws {MultiChunkUnsupported} on-chain payload exceeds one SSTORE2 chunk.
  */

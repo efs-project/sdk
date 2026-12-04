@@ -1107,7 +1107,7 @@ describe('writeFileTier1 — error paths', () => {
   })
 
   it('a node failure while resolving a mirror transport surfaces as RpcError, not MissingTransport', async () => {
-    const { ctx } = makeCtx({ transports: { onchain: TRANSPORT_ONCHAIN } }) // ipfs → on-chain walk
+    const { ctx, sent, deploys } = makeCtx({ transports: { onchain: TRANSPORT_ONCHAIN } }) // ipfs → on-chain walk
     const pc = ctx.publicClient as unknown as {
       readContract(a: { functionName: string; args?: readonly unknown[] }): Promise<unknown>
     }
@@ -1122,6 +1122,9 @@ describe('writeFileTier1 — error paths', () => {
       mirrors: ['ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d'],
     }).catch((e) => e)
     expect((err as { code?: string }).code).toBe('RpcError')
+    // The lookup fails BEFORE any irreversible step: nothing deployed, no layer sent.
+    expect(sent).toHaveLength(0)
+    expect(deploys).toHaveLength(0)
   })
 
   it('throws InvalidArgument for an explicitly empty mirrors list (no silent on-chain store)', async () => {

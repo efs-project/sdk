@@ -103,7 +103,9 @@ function schemeOf(uri: string): string | undefined {
  * transport anchor — so the SDK fails with a clear, actionable error instead of
  * letting MirrorResolver revert with `InvalidTransport`.
  *
- * @throws {EfsError} `MissingTransport` when the transport anchor cannot be resolved.
+ * @throws {EfsError} `MissingTransport` when the `/transports/<segment>` anchor is absent.
+ * @throws {EfsError} `RpcError`, `WrongChain`, … when the anchor lookup's reads fail (not
+ *   evidence the transport is missing, so never reported as `MissingTransport`).
  */
 export async function resolveMirrorTransport(
   publicClient: ResolvePublicClient,
