@@ -3,6 +3,8 @@ import {
   ProviderRpcError,
   UserRejectedRequestError,
   RpcError as ViemRpcError,
+  encodeErrorResult,
+  stringToHex,
   toFunctionSelector,
 } from 'viem'
 import { sepolia } from 'viem/chains'
@@ -117,27 +119,69 @@ describe('classifyError (ADR-0007 classifier)', () => {
     expect(out.cause).toBe(revert)
   })
 
-  it('a named custom error keeps its arguments in the headline; strings show only a length', () => {
+  it('a named custom error keeps its arguments in the headline; only declared address/bytes32 hex prints', () => {
     const uid = `0x${'ab'.repeat(32)}`
     const ADDR = `0x${'12'.repeat(20)}`
+    const asText = `0x${'68'.repeat(32)}` // 32 bytes of encoded text, declared `bytes`
     const revert = new ContractFunctionRevertedError({
       abi: [{ type: 'error', name: 'SomeCustomError', inputs: [] }],
       functionName: 'attest',
       data: '0x',
     })
+    const types = ['bytes32', 'uint256', 'bool', 'string', 'uint256[]', 'bytes', 'address', 'bytes']
     Object.defineProperty(revert, 'data', {
       value: {
         errorName: 'NotAnchorUID',
-        args: [uid, 7n, true, 'https://user:secret@example.org/x', [1n], '0x6869', ADDR],
+        abiItem: { type: 'error', name: 'NotAnchorUID', inputs: types.map((type) => ({ type })) },
+        args: [uid, 7n, true, 'https://user:secret@example.org/x', [1n], '0x6869', ADDR, asText],
       },
       configurable: true,
     })
     const out = classifyError(revert)
     expect(out).toBeInstanceOf(ContractReverted)
     expect(out.shortMessage).toBe(
-      `Contract reverted with NotAnchorUID(${uid}, 7, true, <string, 33 chars>, …, <bytes, 2>, ${ADDR}).`,
+      `Contract reverted with NotAnchorUID(${uid}, 7, true, <string, 33 chars>, …, <bytes, 2>, ${ADDR}, <bytes, 32>).`,
     )
     expect(out.shortMessage).not.toContain('secret')
+  })
+
+  it('a real viem decode carries the ABI types the headline keys on', () => {
+    const abi = [
+      {
+        type: 'error',
+        name: 'BadMirror',
+        inputs: [
+          { type: 'bytes32', name: 'uid' },
+          { type: 'bytes', name: 'uri' },
+        ],
+      },
+    ] as const
+    const uid = `0x${'cd'.repeat(32)}` as const
+    const revert = new ContractFunctionRevertedError({
+      abi,
+      functionName: 'attest',
+      data: encodeErrorResult({
+        abi,
+        errorName: 'BadMirror',
+        args: [uid, stringToHex('ipfs://k')],
+      }),
+    })
+    expect(classifyError(revert).shortMessage).toBe(
+      `Contract reverted with BadMirror(${uid}, <bytes, 8>).`,
+    )
+  })
+
+  it('with no ABI item, no hex argument prints (fail closed to a length)', () => {
+    const revert = new ContractFunctionRevertedError({
+      abi: [{ type: 'error', name: 'SomeCustomError', inputs: [] }],
+      functionName: 'attest',
+      data: '0x',
+    })
+    Object.defineProperty(revert, 'data', {
+      value: { errorName: 'Odd', args: [`0x${'ab'.repeat(32)}`, 3n] },
+      configurable: true,
+    })
+    expect(classifyError(revert).shortMessage).toBe('Contract reverted with Odd(<bytes, 32>, 3).')
   })
 
   it('a no-argument custom error headline is unchanged', () => {

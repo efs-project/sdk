@@ -781,24 +781,31 @@ function internalErrorWithoutRevert(revert: ContractFunctionRevertedError): stri
 /**
  * Render a decoded custom error's arguments for a headline: `(0xabc…, 3)`. UIDs,
  * addresses, numbers and booleans are what EFS/EAS errors carry, and they say which
- * record failed. A string, or hex of any other width (a `bytes` value), is shown only
- * by its length: resolver errors can echo a caller's URI, and a URI can carry
- * credentials (the full decoded args stay on `.cause`). Empty when there are no arguments; capped at 240 characters.
+ * record failed. Hex prints only where the error's ABI declares `address` or `bytes32`;
+ * any other string or hex (a `bytes` or `string` argument, or any argument when the
+ * ABI item is missing) is shown only by its length: resolver errors can echo a caller's
+ * URI, and a URI can carry credentials (the full decoded args stay on `.cause`). Empty when there are no arguments; capped at 240 characters.
  */
-function revertArgs(args: readonly unknown[] | undefined): string {
+function revertArgs(
+  args: readonly unknown[] | undefined,
+  inputs: readonly { type?: string }[] | undefined,
+): string {
   if (args === undefined || args.length === 0) return ''
-  const one = (a: unknown): string => {
+  const one = (a: unknown, type: string | undefined): string => {
     if (typeof a === 'bigint' || typeof a === 'number' || typeof a === 'boolean') return String(a)
     if (typeof a === 'string') {
-      // Only address- and bytes32-width hex prints (UIDs, schemas, accounts). Other hex
-      // is a `bytes` value that could hold encoded text such as a URI: length only.
-      if (/^0x(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(a)) return a
-      if (/^0x(?:[0-9a-fA-F]{2})*$/.test(a)) return `<bytes, ${(a.length - 2) / 2}>`
-      return `<string, ${a.length} chars>`
+      // Print a hex value only when the error's ABI DECLARES it an address or bytes32
+      // (UIDs, schemas, accounts). The value's width alone proves nothing: a `bytes` or
+      // `string` argument can be exactly 20 or 32 bytes of encoded text. No ABI type,
+      // no print: fail closed to a length.
+      if ((type === 'address' || type === 'bytes32') && /^0x[0-9a-fA-F]+$/.test(a)) return a
+      return /^0x(?:[0-9a-fA-F]{2})*$/.test(a)
+        ? `<bytes, ${(a.length - 2) / 2}>`
+        : `<string, ${a.length} chars>`
     }
     return '…'
   }
-  const out = `(${args.map(one).join(', ')})`
+  const out = `(${args.map((a, k) => one(a, inputs?.[k]?.type)).join(', ')})`
   return out.length > 240 ? `${out.slice(0, 239)}…)` : out
 }
 
@@ -826,7 +833,7 @@ function fromRevert(revert: ContractFunctionRevertedError, original: unknown): E
   }
 
   const headline = errorName
-    ? `Contract reverted with ${errorName}${revertArgs(revert.data?.args)}.`
+    ? `Contract reverted with ${errorName}${revertArgs(revert.data?.args, (revert.data?.abiItem as { inputs?: readonly { type?: string }[] } | undefined)?.inputs)}.`
     : reason
       ? `Contract reverted: ${reason}`
       : (revert.shortMessage ?? 'Contract reverted.')
