@@ -1415,7 +1415,7 @@ describe('makePinsNs', () => {
     expect((err as { code?: string }).code).toBe('InvalidArgument')
     expect(String((err as Error).message)).toMatch(/not the DATA file bucket/)
     expect(String((err as Error).message)).toMatch(
-      /found as a file only while no file anchor of that name exists/,
+      /found as a file by path reads only while no file anchor of that name exists/,
     )
     expect(String((err as Error).message)).not.toMatch(/never reads/)
     expect(calls).toHaveLength(0)
