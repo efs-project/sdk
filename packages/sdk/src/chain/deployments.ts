@@ -8,6 +8,7 @@ import type { Abi, Address, Hex, PublicClient } from 'viem'
 import { keccak256 } from 'viem'
 import { DeploymentNotFound, EfsError, SchemaMismatchError } from '../errors.js'
 import { aliasResolverAbi, indexerAbi, listEntryResolverAbi, listResolverAbi } from './abi/index.js'
+import { type EfsFeeModel, HUMANODE_CHAIN_ID, HUMANODE_TESTNET5_CHAIN_ID } from './fees.js'
 
 /** The EFS + EAS contract addresses on a chain. The view/router addresses are the
  * read-resolution trust root, so they are integrity-checked at construct time.
@@ -126,6 +127,10 @@ export type EfsDeployment = {
   /** The pinned view-revision record ({@link EfsViewRevision}); optional — an
    * override without it skips the codehash gate (back-compat). */
   views?: EfsViewRevision
+  /** How the SDK prices sends on this chain (ADR-0023). Omitted: `fixed` on a
+   * known fixed-fee chain (Humanode), else `market` (fees left to viem/the
+   * wallet, as before). */
+  fees?: EfsFeeModel
 }
 
 export type DeploymentsMap = Record<number, EfsDeployment>
@@ -281,6 +286,15 @@ export function resolveDeployment(chainId: number, override?: DeploymentsMap): E
       throw new DeploymentNotFound(
         chainId,
         'The community devnet currently runs fork-local addresses/UIDs that do NOT mirror the built-in Sepolia record (see ADR-0018) — pass its actual deployment via the `deployments` override.',
+      )
+    }
+    if (
+      (chainId === HUMANODE_CHAIN_ID || chainId === HUMANODE_TESTNET5_CHAIN_ID) &&
+      override === undefined
+    ) {
+      throw new DeploymentNotFound(
+        chainId,
+        'EFS has no recorded deployment on Humanode yet (it needs its own EAS, SchemaRegistry and EFS deploy) — pass the deployment via the `deployments` override. Fees there are fixed: the SDK pays exactly the base fee with no tip (ADR-0023).',
       )
     }
     throw new DeploymentNotFound(chainId)

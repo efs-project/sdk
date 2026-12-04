@@ -14,3 +14,12 @@ export {
   type EfsContracts,
   type EfsSchemaUIDs,
 } from './deployments.js'
+
+export {
+  feeModelOf,
+  fixedFeeFields,
+  FIXED_FEE_CHAIN_IDS,
+  HUMANODE_CHAIN_ID,
+  HUMANODE_TESTNET5_CHAIN_ID,
+  type EfsFeeModel,
+} from './fees.js'

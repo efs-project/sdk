@@ -68,3 +68,4 @@ Compact, scannable — one screen per ADR. Copy `_template.md`. The next number 
 - [ADR-0020 — Fail over past a content-hash mismatch](./0020-fail-over-past-content-hash-mismatch.md)
 - [ADR-0021 — Opt-in Swarm (`bzz://`) reads through caller-chosen gateways](./0021-opt-in-swarm-reads.md) _(superseded in part by ADR-0022)_
 - [ADR-0022 — Scan for Swarm keys in the URL readers actually fetch](./0022-swarm-key-scan-normalization.md)
+- [ADR-0023 — Pay exactly the base fee on fixed-fee chains](./0023-fixed-fee-chains.md)
