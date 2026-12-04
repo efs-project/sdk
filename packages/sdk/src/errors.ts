@@ -607,9 +607,24 @@ export class RpcError extends EfsError {
 const DEFINITE_SEND_REFUSALS: ReadonlySet<string> = new Set([
   // Wallet/provider REFUSALS (EIP-1193): the request was answered with a
   // refusal, so no transaction entered the mempool.
+  //
+  // viem's sendTransaction retries a failed `eth_sendTransaction` as
+  // `wallet_sendTransaction` when the first error is InvalidInput (-32000,
+  // e.g. 'already known'), InvalidParams, MethodNotFound or
+  // MethodNotSupported, and if the retry fails with anything but
+  // MethodNotFound/MethodNotSupported it throws the RETRY's error — the
+  // original is lost. So an error surfacing from a send may be the answer to
+  // the retry, masking an 'already known' tx that is in the mempool.
+  //
+  // `UserRejected` (4001) stays definite: masking needs a wallet that answers
+  // -32000 to `eth_sendTransaction` and then prompts again for the retry, which
+  // we accept as a theoretical gap.
   'UserRejected', // 4001 — the user declined to sign
-  'Unauthorized', // 4100 — the method is not authorized for this account
-  'UnsupportedMethod', // 4200 — the provider does not implement the method
+  // `Unauthorized` (4100) and `UnsupportedMethod` (4200) are deliberately
+  // ABSENT: they are the natural answers to the `wallet_sendTransaction`
+  // retry, so they cannot prove the first send was refused. The cost: a wallet
+  // that truly lacks the method (or refuses the account) reports
+  // "may have been sent" instead of "not sent".
   'Disconnected', // 4900/4901 — the provider is not connected to a chain
   // A DECODED contract revert: the node simulated and rejected it. Only with
   // real revert evidence — a bare `-32603` that viem dressed up as a revert

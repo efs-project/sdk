@@ -26,6 +26,7 @@ import {
 } from '../src/writes/submit.js'
 import {
   AMBIGUOUS_SEND_ERRORS,
+  MASKED_SEND_ERRORS,
   REVERT_SEND_ERRORS,
   viemSendError,
 } from './helpers/wallet-send-errors.js'
@@ -1290,6 +1291,18 @@ describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-sen
       })
       const err = await submitWriteTier1(plan, ctx).catch((e) => e)
       expect(err).toBeInstanceOf(WriteNotSentError)
+    })
+  }
+
+  for (const [label, sendErr, retryErr] of MASKED_SEND_ERRORS) {
+    it(`${label} → WriteSendUnknownError, never WriteNotSentError`, async () => {
+      const plan = buildFileWriteGraph(bytesInput)
+      const error = await viemSendError(sendErr, retryErr)
+      const { ctx, sent } = makeMockChain({ sendErrorOnCall: { call: 2, error } })
+      const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(WriteSendUnknownError)
+      expect(err).not.toBeInstanceOf(WriteNotSentError)
+      expect(sent).toHaveLength(1)
     })
   }
 

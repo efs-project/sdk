@@ -26,11 +26,12 @@ import { createEfsClient } from '../src/index.js'
 import {
   ACCOUNT,
   AMBIGUOUS_SEND_ERRORS,
+  MASKED_SEND_ERRORS,
   REVERT_SEND_ERRORS,
-  WALLET_NAMESPACE_MISSING,
   type WalletSendError,
   rawProviderError,
   viemSendError,
+  walletProvider,
 } from './helpers/wallet-send-errors.js'
 
 describe('classifyError (ADR-0007 classifier)', () => {
@@ -189,24 +190,11 @@ describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-sen
     },
   } as never
 
-  function sendingProvider(err: WalletSendError) {
-    const calls: string[] = []
-    return {
-      calls,
-      request: async ({ method }: { method: string }) => {
-        calls.push(method)
-        if (method === 'eth_chainId') return '0xaa36a7'
-        if (method === 'eth_sendTransaction') throw rawProviderError(err)
-        if (method === 'wallet_sendTransaction') throw WALLET_NAMESPACE_MISSING()
-        throw Object.assign(new Error(`unexpected ${method}`), { code: 4200 })
-      },
-    }
-  }
-  async function easAttestError(err: WalletSendError) {
-    const provider = sendingProvider(err)
+  async function easAttestError(err: WalletSendError, retryErr?: WalletSendError) {
+    const provider = walletProvider(err, retryErr)
     const efs = createEfsClient({ provider: provider as never, chain: sepolia, account: ACCOUNT })
     const out = await efs.eas.attest(attestRequest).catch((e: unknown) => e)
-    return { out, sends: provider.calls.filter((m) => m === 'eth_sendTransaction').length }
+    return { out, sends: provider.count('eth_sendTransaction') }
   }
 
   for (const [label, shape] of AMBIGUOUS_SEND_ERRORS) {
@@ -257,6 +245,18 @@ describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-sen
     expect(classifyError(err)).toBeInstanceOf(ContractReverted)
     expect(isDefiniteSendRefusal(err)).toBe(true)
   })
+
+  // viem retries a -32000 send as `wallet_sendTransaction` and throws the
+  // RETRY's error, so a 4200/4100 from a send can mask an 'already known' tx.
+  for (const [label, sendErr, retryErr] of MASKED_SEND_ERRORS) {
+    it(`${label} → not a definite refusal; eas.attest is EasSendUnknown after one send`, async () => {
+      const err = await viemSendError(sendErr, retryErr)
+      expect(isDefiniteSendRefusal(err)).toBe(false)
+      const { out, sends } = await easAttestError(sendErr, retryErr)
+      expect(out).toBeInstanceOf(EasSendUnknown)
+      expect(sends).toBe(1)
+    })
+  }
 
   it('control: a user rejection (4001) is still a definite refusal', async () => {
     const shape = { code: 4001, message: 'User rejected the request.' }

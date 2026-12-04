@@ -23,6 +23,7 @@ import {
   buildSstore2InitCode,
   storeOnchain,
 } from '../src/writes/onchain.js'
+import { MASKED_SEND_ERRORS, viemSendError } from './helpers/wallet-send-errors.js'
 
 const CHUNK_ADDR = '0x000000000000000000000000000000000000c0de' as Address
 const MANAGER_ADDR = '0x00000000000000000000000000000000000a1234' as Address
@@ -305,6 +306,22 @@ describe('chunk send outcome (review r3740994134)', () => {
     expect(err).not.toBeInstanceOf(OnchainSendUnknown)
     expect((err as { code?: string }).code).toBe('UserRejected')
   })
+})
+
+describe('chunk send: a 4200/4100 may mask an already-known send', () => {
+  // viem retries a -32000 send as wallet_sendTransaction and throws the
+  // RETRY's error, so a 4200/4100 cannot prove the chunk deploy was refused.
+  for (const [label, sendErr, retryErr] of MASKED_SEND_ERRORS) {
+    it(`${label} → OnchainSendUnknown`, async () => {
+      const { ctx } = makeCtx()
+      const error = await viemSendError(sendErr, retryErr)
+      ;(ctx.walletClient as { sendTransaction: unknown }).sendTransaction = async () => {
+        throw error
+      }
+      const err = await storeOnchain(new Uint8Array([1, 2, 3]), ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(OnchainSendUnknown)
+    })
+  }
 })
 
 describe('OnchainStoreIncomplete (review r3740549054)', () => {

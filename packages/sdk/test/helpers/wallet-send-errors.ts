@@ -102,19 +102,39 @@ export function rawProviderError(err: WalletSendError): Error {
   return Object.assign(new Error(err.message), err)
 }
 
-/** The error viem surfaces from `writeContract` when the wallet throws `err`. */
-export async function viemSendError(err: WalletSendError): Promise<unknown> {
+/**
+ * An EIP-1193 provider whose `eth_sendTransaction` throws `sendErr`, and whose
+ * `wallet_sendTransaction` (viem's fallback retry) throws `retryErr` — by
+ * default `-32601`, so viem rethrows the original send error. Records every
+ * method called.
+ */
+export function walletProvider(sendErr: WalletSendError, retryErr?: WalletSendError) {
+  const calls: string[] = []
+  return {
+    calls,
+    count: (method: string) => calls.filter((m) => m === method).length,
+    request: async ({ method }: { method: string }) => {
+      calls.push(method)
+      if (method === 'eth_chainId') return '0xaa36a7'
+      if (method === 'eth_sendTransaction') throw rawProviderError(sendErr)
+      if (method === 'wallet_sendTransaction') {
+        throw retryErr !== undefined ? rawProviderError(retryErr) : WALLET_NAMESPACE_MISSING()
+      }
+      throw new Error(`unexpected ${method}`)
+    },
+  }
+}
+
+/** The error viem surfaces from `writeContract` when the wallet throws `err`
+ * (and, if given, `retryErr` for viem's `wallet_sendTransaction` retry). */
+export async function viemSendError(
+  err: WalletSendError,
+  retryErr?: WalletSendError,
+): Promise<unknown> {
   const wallet = createWalletClient({
     chain: sepolia,
     account: ACCOUNT,
-    transport: custom({
-      async request({ method }: { method: string }) {
-        if (method === 'eth_chainId') return '0xaa36a7'
-        if (method === 'eth_sendTransaction') throw rawProviderError(err)
-        if (method === 'wallet_sendTransaction') throw WALLET_NAMESPACE_MISSING()
-        throw new Error(`unexpected ${method}`)
-      },
-    }),
+    transport: custom(walletProvider(err, retryErr)),
   })
   try {
     await wallet.writeContract({
@@ -128,3 +148,36 @@ export async function viemSendError(err: WalletSendError): Promise<unknown> {
   }
   throw new Error('viemSendError: writeContract did not throw')
 }
+
+const ALREADY_KNOWN: WalletSendError = { code: -32000, message: 'already known' }
+
+/**
+ * Sends whose surfacing error is 4200/4100 — either viem's `wallet_sendTransaction`
+ * retry answering it (masking an 'already known' first send), or the wallet
+ * answering `eth_sendTransaction` with it directly. Never a definite refusal.
+ * Each entry: [label, eth_sendTransaction error, wallet_sendTransaction error?].
+ */
+export const MASKED_SEND_ERRORS: ReadonlyArray<
+  readonly [string, WalletSendError, WalletSendError | undefined]
+> = [
+  [
+    "'already known', then the wallet_sendTransaction retry answers 4200",
+    ALREADY_KNOWN,
+    { code: 4200, message: 'The requested method is not supported.' },
+  ],
+  [
+    "'already known', then the wallet_sendTransaction retry answers 4100",
+    ALREADY_KNOWN,
+    { code: 4100, message: 'The requested account and/or method has not been authorized.' },
+  ],
+  [
+    'eth_sendTransaction answered 4200 directly',
+    { code: 4200, message: 'The requested method is not supported.' },
+    undefined,
+  ],
+  [
+    'eth_sendTransaction answered 4100 directly',
+    { code: 4100, message: 'The requested account and/or method has not been authorized.' },
+    undefined,
+  ],
+]
