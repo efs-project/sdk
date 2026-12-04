@@ -40,7 +40,7 @@ import type { Address, Hex } from 'viem'
 import { edgeResolverAbi } from '../chain/abi/edgeResolver.js'
 import { indexerAbi } from '../chain/abi/indexer.js'
 import { EfsError } from '../errors.js'
-import { type CanonicalName, encodeName } from '../names/segment.js'
+import { type CanonicalName, InvalidAnchorNameError, encodeName } from '../names/segment.js'
 import { read } from './context.js'
 
 /** The empty UID (`bytes32(0)`) — the kernel's "name slot is empty" sentinel and
@@ -486,4 +486,11 @@ export async function planExistingAncestorVisibilityTags(
     needTags.push(bottomUp[i] as Hex)
   }
   return needTags
+}
+
+/** `true` when a `/transports/<segment>` walk failed because the anchor is ABSENT
+ * (or its name cannot exist) — the only failures that mean "no transport". A node
+ * failure or a wrong chain is not evidence of absence and must surface as itself. */
+export function isMissingTransportAnchor(cause: unknown): boolean {
+  return cause instanceof ParentNotFoundError || cause instanceof InvalidAnchorNameError
 }

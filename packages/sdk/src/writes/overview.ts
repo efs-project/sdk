@@ -27,6 +27,7 @@
 
 import type { Hex } from 'viem'
 import { EfsError } from '../errors.js'
+import { ParentNotFoundError } from '../reads/resolve.js'
 import { OVERVIEW_NAME } from '../types.js'
 import type { WriteOptions, WriteReceipt } from '../types.js'
 import { type FileWriteContext, writeFileTier1 } from './file.js'
@@ -50,7 +51,9 @@ function overviewPath(container: string): string {
 export interface OverviewWriteContext extends FileWriteContext {
   /** Resolve a path string to its anchor UID via the indexer (the SAME walk
    * `resolvePathToAnchor` / `efs.graph.tags` use). Injected so this module reuses the
-   * read engine's resolver without importing the whole read context. */
+   * read engine's resolver without importing the whole read context. A missing
+   * anchor is the zero UID OR a thrown `ParentNotFoundError` (both are refused);
+   * any other throw propagates. */
   readonly resolveAnchorPath: (path: string) => Promise<Hex>
 }
 
@@ -62,6 +65,8 @@ export interface OverviewWriteContext extends FileWriteContext {
  *   deployment is missing the canonical `system` tag-definition — without it the
  *   marker TAG cannot be authored, and silently writing an untagged README would
  *   expose it as a visible sibling, the exact footgun this verb avoids).
+ * @throws {EfsError} `RpcError`, `WrongChain`, … when the `/tags/system` lookup's
+ *   reads fail (before anything is sent).
  */
 export async function setOverview(
   container: string,
@@ -75,7 +80,18 @@ export async function setOverview(
   // A drifted public provider could otherwise resolve a non-canonical `system` anchor (so
   // SAFETY_EXCLUDES won't hide the README) or fail after earlier work. Fail closed first.
   await ctx.assertChain?.()
-  const overviewSystemTagDef = await ctx.resolveAnchorPath(SYSTEM_TAG_PATH)
+  // The client wires `resolveAnchorPath` to the path walk, which THROWS
+  // `ParentNotFoundError` for a missing segment rather than returning the zero UID.
+  // Both mean "this deployment has no /tags/system", so both reach the refusal below
+  // (a fresh deploy whose bootstrap did not seed it otherwise got a confusing
+  // path-resolution error). Any other failure propagates as itself.
+  let overviewSystemTagDef: Hex
+  try {
+    overviewSystemTagDef = await ctx.resolveAnchorPath(SYSTEM_TAG_PATH)
+  } catch (cause) {
+    if (!(cause instanceof ParentNotFoundError)) throw cause
+    overviewSystemTagDef = ZERO_UID
+  }
   if (overviewSystemTagDef === ZERO_UID) {
     throw new EfsError(
       `efs.fs.setOverview: the deployment has no '${SYSTEM_TAG_PATH}' tag definition, so the Overview marker TAG cannot be authored. Writing an untagged README would expose it as a visible folder sibling — refusing rather than doing that. (The deploy seeds /tags/system; use a deployment that has it.)`,
@@ -96,7 +112,6 @@ export async function setOverview(
   })
 }
 
-/** Re-export the resolved zero sentinel check is unnecessary — `resolveAnchorPath`
- * returns the zero UID for a missing anchor; the caller (`index.ts`) wraps the throw.
- * Exposed for tests that assert on the path mapping. */
+/** Exposed for tests that assert on the path mapping. A missing `/tags/system`
+ * (zero UID or `ParentNotFoundError` from `resolveAnchorPath`) is refused above. */
 export { overviewPath, SYSTEM_TAG_PATH }
