@@ -1,8 +1,14 @@
 import {
+  http,
+  type BaseError,
+  CallExecutionError,
   ContractFunctionRevertedError,
   ProviderRpcError,
+  RpcRequestError,
   UserRejectedRequestError,
   RpcError as ViemRpcError,
+  createPublicClient,
+  createWalletClient,
   encodeErrorResult,
   stringToHex,
   toFunctionSelector,
@@ -28,10 +34,12 @@ import { createEfsClient } from '../src/index.js'
 import {
   ACCOUNT,
   AMBIGUOUS_SEND_ERRORS,
+  ERROR_STRING_REVERT,
   MASKED_SEND_ERRORS,
   REVERT_SEND_ERRORS,
   type WalletSendError,
   rawProviderError,
+  viemLocalEstimateError,
   viemSendError,
   walletProvider,
 } from './helpers/wallet-send-errors.js'
@@ -414,5 +422,172 @@ describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-sen
     expect(isDefiniteSendRefusal(err)).toBe(true)
     const { out } = await easAttestError(shape)
     expect(out).toBeInstanceOf(UserRejected)
+  })
+})
+
+describe("Geth -32000 'execution reverted' with revert data (viem's ExecutionRevertedError)", () => {
+  const INVALID_SCHEMA = toFunctionSelector('InvalidSchema()')
+  const TX_HASH = `0x${'ab'.repeat(32)}` // 32 bytes: not ABI revert data
+
+  describe('answered by a node-signed eth_sendTransaction: decoded, but NOT definite', () => {
+    it('Error(string) data → RpcError naming the decoded error; not a definite refusal', async () => {
+      const err = await viemSendError({
+        code: -32000,
+        message: 'execution reverted',
+        data: ERROR_STRING_REVERT,
+      })
+      const out = classifyError(err)
+      expect(out).toBeInstanceOf(RpcError)
+      // Error(string) decodes as a named error; its text shows only as a length (#23).
+      expect(out.shortMessage).toContain('Contract reverted with Error(<string, 4 chars>).')
+      expect(out.shortMessage).toContain('not proven')
+      expect(isDefiniteSendRefusal(err)).toBe(false)
+    })
+
+    it('InvalidSchema data → RpcError, not SchemaMismatch; not definite', async () => {
+      const shape = { code: -32000, message: 'execution reverted', data: INVALID_SCHEMA }
+      const err = await viemSendError(shape)
+      expect(classifyError(err).code).toBe('RpcError')
+      expect(isDefiniteSendRefusal(err)).toBe(false)
+    })
+
+    it("the retry masks a mempool tx: 'already known', then the retry reverts with data", async () => {
+      const err = await viemSendError(
+        { code: -32000, message: 'already known' },
+        { code: -32000, message: 'execution reverted', data: ERROR_STRING_REVERT },
+      )
+      expect(isDefiniteSendRefusal(err)).toBe(false)
+    })
+
+    it('a 32-byte data value (a tx hash) is not decoded as a revert', async () => {
+      const err = await viemSendError({
+        code: -32000,
+        message: 'execution reverted',
+        data: TX_HASH,
+      })
+      const out = classifyError(err)
+      expect(out.code).toBe('RpcError')
+      expect(out.shortMessage).not.toContain('Contract reverted')
+      expect(isDefiniteSendRefusal(err)).toBe(false)
+    })
+  })
+
+  describe('answered by eth_estimateGas for a local account: a decoded revert, definite', () => {
+    it('Error(string) data → ContractReverted naming the decoded error; nothing was sent', async () => {
+      const { err, sends } = await viemLocalEstimateError({
+        code: -32000,
+        message: 'execution reverted',
+        data: ERROR_STRING_REVERT,
+      })
+      expect(sends).toBe(0)
+      const out = classifyError(err)
+      expect(out).toBeInstanceOf(ContractReverted)
+      expect(out.shortMessage).toBe('Contract reverted with Error(<string, 4 chars>).')
+      expect(isDefiniteSendRefusal(err)).toBe(true)
+    })
+
+    it('InvalidSchema data → SchemaMismatch, definite', async () => {
+      const { err, sends } = await viemLocalEstimateError({
+        code: -32000,
+        message: 'execution reverted',
+        data: INVALID_SCHEMA,
+      })
+      expect(sends).toBe(0)
+      expect(classifyError(err)).toBeInstanceOf(SchemaMismatchError)
+      expect(isDefiniteSendRefusal(err)).toBe(true)
+    })
+
+    it('a local account whose eth_sendRawTransaction itself reverts stays not-definite', async () => {
+      const { err, sends } = await viemLocalEstimateError(undefined, {
+        code: -32000,
+        message: 'execution reverted',
+        data: ERROR_STRING_REVERT,
+      })
+      expect(sends).toBe(1)
+      expect(classifyError(err).code).toBe('RpcError')
+      expect(isDefiniteSendRefusal(err)).toBe(false)
+    })
+
+    it('no revert data → stays RpcError (text alone is not decoded)', async () => {
+      const { err, sends } = await viemLocalEstimateError({
+        code: -32000,
+        message: 'execution reverted',
+      })
+      expect(sends).toBe(0)
+      expect(classifyError(err).code).toBe('RpcError')
+    })
+  })
+})
+
+describe('Geth -32000 over the real http() transport (RpcRequestError carries the data)', () => {
+  const INVALID_SCHEMA = toFunctionSelector('InvalidSchema()')
+  /** A viem public client whose node answers every JSON-RPC call with `error`. */
+  const nodeAnswering = (error: { code: number; message: string; data?: string }) =>
+    createPublicClient({
+      chain: sepolia,
+      transport: http('http://127.0.0.1:1', {
+        retryCount: 0,
+        fetchFn: async (_url, init) => {
+          const { id } = JSON.parse(String(init?.body)) as { id: number }
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id, error }), {
+            headers: { 'content-type': 'application/json' },
+          })
+        },
+      }),
+    })
+  const geth = { code: -32000, message: 'execution reverted', data: INVALID_SCHEMA }
+
+  it('eth_estimateGas (EstimateGasExecutionError) → SchemaMismatch, definite', async () => {
+    const err = await nodeAnswering(geth)
+      .estimateGas({ account: ACCOUNT, to: ACCOUNT, data: '0x' })
+      .catch((e: unknown) => e)
+    expect((err as BaseError).walk((e) => e instanceof RpcRequestError)).toBeInstanceOf(
+      RpcRequestError,
+    )
+    expect(classifyError(err)).toBeInstanceOf(SchemaMismatchError)
+    expect(isDefiniteSendRefusal(err)).toBe(true)
+  })
+
+  it('eth_call (CallExecutionError) → SchemaMismatch, definite', async () => {
+    const err = await nodeAnswering(geth)
+      .call({ account: ACCOUNT, to: ACCOUNT, data: '0x' })
+      .catch((e: unknown) => e)
+    expect((err as BaseError).walk((e) => e instanceof CallExecutionError)).toBeInstanceOf(
+      CallExecutionError,
+    )
+    expect(classifyError(err)).toBeInstanceOf(SchemaMismatchError)
+    expect(isDefiniteSendRefusal(err)).toBe(true)
+  })
+
+  it('eth_sendTransaction over http → RpcError, not definite', async () => {
+    const wallet = createWalletClient({
+      chain: sepolia,
+      account: ACCOUNT,
+      transport: http('http://127.0.0.1:1', {
+        retryCount: 0,
+        fetchFn: async (_url, init) => {
+          const { id, method } = JSON.parse(String(init?.body)) as { id: number; method: string }
+          const body =
+            method === 'eth_chainId'
+              ? { jsonrpc: '2.0', id, result: '0xaa36a7' }
+              : method === 'eth_sendTransaction'
+                ? { jsonrpc: '2.0', id, error: geth }
+                : { jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } }
+          return new Response(JSON.stringify(body), {
+            headers: { 'content-type': 'application/json' },
+          })
+        },
+      }),
+    })
+    const err = await wallet
+      .writeContract({
+        address: '0xC2679fBD37d54388Ce493F1DB75320D236e1815e',
+        abi: easAbi,
+        functionName: 'multiAttest',
+        args: [[]],
+      })
+      .catch((e: unknown) => e)
+    expect(classifyError(err).code).toBe('RpcError')
+    expect(isDefiniteSendRefusal(err)).toBe(false)
   })
 })
