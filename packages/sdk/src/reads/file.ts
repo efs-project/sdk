@@ -234,6 +234,20 @@ export async function resolvePlacement(
   path: string,
   opts: ReadOpts | undefined,
 ): Promise<ResolvedPlacement | null> {
+  const r = await resolvePlacementOrLink(ctx, path, opts)
+  return r === BROKEN_LINK ? null : r
+}
+
+/** A `followRedirects` walk that ended in a non-`Resolved` status (Dangling,
+ * CycleStopped, DepthExceeded): a broken link, which `info`/`exists` must report as
+ * absent rather than probing the path's literal anchor as a folder. */
+const BROKEN_LINK = Symbol('broken-link')
+
+async function resolvePlacementOrLink(
+  ctx: ReadContext,
+  path: string,
+  opts: ReadOpts | undefined,
+): Promise<ResolvedPlacement | null | typeof BROKEN_LINK> {
   const attesters = await resolveAttesters(ctx, opts)
   const { contracts, schemas } = ctx.deployment
 
@@ -252,7 +266,8 @@ export async function resolvePlacement(
   let via: readonly RedirectRecord[] | undefined
   if (cap > 0) {
     const r = await resolveFilePathWithSymlinks(ctx, path, attesters, cap)
-    if (r.kind === 'not-found' || r.kind === 'status') return null
+    if (r.kind === 'not-found') return null
+    if (r.kind === 'status') return BROKEN_LINK
     if (r.kind === 'data') {
       // Vector 1: symlink → DATA. That DATA is the resolved file; there is no
       // placement PIN. The voucher (resolvedBy) is the LAST symlink's attester,
@@ -446,12 +461,14 @@ export async function readReservedPropertyAt(
  * makes `.attestations` non-optional (sdk-read-surface §Type narrowing).
  */
 export async function info(ctx: ReadContext, path: string, opts?: ReadOpts): Promise<FileInfo> {
-  const placement = await resolvePlacement(ctx, path, opts)
+  const resolved = await resolvePlacementOrLink(ctx, path, opts)
+  const placement = resolved === BROKEN_LINK ? null : resolved
   if (!placement) {
     // No file placed under the lens. A FOLDER at the path still exists: answering
     // `exists:false` would report a true thing as absent (the folder `fs.list` lists).
-    // A folder has no DATA, so no ref, properties or placement provenance.
-    const folder = (await folderAnchorAt(ctx, path)) !== undefined
+    // A folder has no DATA, so no ref, properties or placement provenance. A broken
+    // link (followRedirects) is absent: its literal anchor is the link, not a folder.
+    const folder = resolved !== BROKEN_LINK && (await folderAnchorAt(ctx, path)) !== undefined
     // Otherwise absent under the lens — a normal empty, not an error. Provenance still present.
     const absent: FileInfo = {
       exists: folder,
@@ -550,8 +567,9 @@ export async function info(ctx: ReadContext, path: string, opts?: ReadOpts): Pro
  * itself never converts an empty placement into a throw).
  */
 export async function exists(ctx: ReadContext, path: string, opts?: ReadOpts): Promise<boolean> {
-  const placement = await resolvePlacement(ctx, path, opts)
-  return placement !== null || (await folderAnchorAt(ctx, path)) !== undefined
+  const resolved = await resolvePlacementOrLink(ctx, path, opts)
+  if (resolved === BROKEN_LINK) return false
+  return resolved !== null || (await folderAnchorAt(ctx, path)) !== undefined
 }
 
 /**
@@ -559,9 +577,12 @@ export async function exists(ctx: ReadContext, path: string, opts?: ReadOpts): P
  * `fs.list` resolves a directory with (`resolvePathToAnchor`: the generic slot at every
  * segment; `/` is the root folder). A generic anchor is a folder (EFSFileView's
  * `isFolder`), so a path `fs.list` lists is a path `info`/`exists` report. Like
- * `fs.list`, it does not follow symlinks and is not lens-scoped: folder anchors are
- * shared, and the lens decides which entries a listing shows, not whether the folder
- * is there. Only reached when no file is placed, so a file read costs nothing extra.
+ * `fs.list(path)`, it does not follow symlinks and is NOT lens-scoped: it answers "a
+ * folder anchor is at this path", which anyone can create. It does not say the folder
+ * is visible under the lens — the PARENT's listing shows a child folder only where a
+ * lens attester contributed under it, and drops one a lens whited out (ADR-0055); this
+ * answer reflects neither. Only reached when no file is placed, so a file read costs
+ * nothing extra.
  */
 async function folderAnchorAt(ctx: ReadContext, path: string): Promise<Hex | undefined> {
   try {

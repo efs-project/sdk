@@ -730,9 +730,54 @@ describe('info on a folder (the migration prototype read /whitepapers as exists:
         },
       },
     } as ReadContext
-    await expect(info(failing, '/docs/readme.md', { lens: LENS })).rejects.toThrow()
+    await expect(info(failing, '/docs/readme.md', { lens: LENS })).rejects.toThrow(/rpc down/)
     roots = 0
-    await expect(exists(failing, '/docs/readme.md', { lens: LENS })).rejects.toThrow()
+    await expect(exists(failing, '/docs/readme.md', { lens: LENS })).rejects.toThrow(/rpc down/)
+  })
+
+  it('a broken link under followRedirects is absent, not the folder its literal anchor is', async () => {
+    // The symlink source is the generic readme.md anchor; probing it literally would
+    // call a dangling or cyclic link a folder.
+    const OTHER_ANCHOR = uid(0x78)
+    const dangling = {
+      [`${FILE_ANCHOR}|${LENS.toLowerCase()}`]: {
+        redirectUID: uid(0xf01),
+        target: uid(0xdead),
+        kind: 2,
+      },
+    }
+    const cycle = {
+      [`${FILE_ANCHOR}|${LENS.toLowerCase()}`]: {
+        redirectUID: uid(0xf01),
+        target: OTHER_ANCHOR,
+        kind: 2,
+      },
+      [`${OTHER_ANCHOR}|${LENS.toLowerCase()}`]: {
+        redirectUID: uid(0xf02),
+        target: FILE_ANCHOR,
+        kind: 2,
+      },
+    }
+    for (const redirects of [dangling, cycle]) {
+      const ctx = makeCtx({
+        edges: README_EDGES,
+        files: [fileItem({})],
+        redirects,
+        nodes: { [OTHER_ANCHOR]: SCHEMAS.anchor, [FILE_ANCHOR]: SCHEMAS.anchor },
+      })
+      const opts = { lens: LENS, followRedirects: true } as const
+      const i = await info(ctx, '/docs/readme.md', opts)
+      expect(i.exists).toBe(false)
+      expect(i.kind).toBeUndefined()
+      expect(await exists(ctx, '/docs/readme.md', opts)).toBe(false)
+    }
+  })
+
+  it('a folder under followRedirects is still a folder', async () => {
+    const ctx = makeCtx({ edges: README_EDGES, files: [] })
+    const opts = { lens: LENS, followRedirects: true } as const
+    expect(await info(ctx, '/docs', opts)).toMatchObject({ exists: true, kind: 'dir' })
+    expect(await exists(ctx, '/docs', opts)).toBe(true)
   })
 
   it('a missing leaf or a missing parent is still exists:false with no kind', async () => {
