@@ -31,4 +31,6 @@ Picking a path where you meant a specific version is silent breakage when the da
 
 The SDK also builds on two on-chain features: **directory filtering** (pass `excludes` to a directory listing to hide entries carrying given tags, evaluated on-chain) and folder **Overviews** (a folder's `README.md`, read via `fs.overview(path)` and written via `fs.setOverview(...)`). Both are additive and need no new schema. See [ADR-0011](../adr/0011-onchain-filter-and-overviews.md).
 
+**Send pricing.** On most chains the SDK sets no fees: viem or the wallet prices each transaction. On a chain with a fixed base fee (Humanode, 5234 and 14853), every SDK send the caller did not price pays exactly the latest block's base fee with no tip (`gasPrice` for a `legacy`/`eip2930` send). The base fee is read once per send; if that read fails, nothing is sent and the SDK throws `FeeQuoteFailed`. A deployment record can force either policy with `fees: 'market' | 'fixed'`, but `fixed` is only correct where the base fee never moves block to block. See [ADR-0023](../adr/0023-fixed-fee-chains.md).
+
 For exact signatures, see the package READMEs and (later) the generated API reference.

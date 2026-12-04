@@ -32,6 +32,7 @@ import {
   resolveDeployment,
   verifyDeployment,
 } from './chain/deployments.js'
+import { withFeePolicy } from './chain/fees.js'
 import { type DecodedAttestation, decodeAttestation } from './decode.js'
 import {
   type AttestationRequest,
@@ -755,7 +756,7 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
         'a pluggable signature verifier is a reserved seam (ADR-0014); ECDSA is assumed today.',
     })
   }
-  const { publicClient, walletClient } = resolveClients(config)
+  const { publicClient, walletClient: baseWallet } = resolveClients(config)
   const override = config.deployments
   // Require a chain-bound public client at construction. The write/raw/eas paths resolve
   // the deployment SYNCHRONOUSLY from `publicClient.chain.id` and then VALIDATE it against
@@ -774,6 +775,13 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
     )
   }
   const getDeployment = () => resolveDeployment(chainIdOf(publicClient), override)
+  // Every SDK send (attest batches, on-chain byte stores, raw EAS verbs, `efs.raw`
+  // writes) goes through this one wallet, so the per-chain fee policy (ADR-0023:
+  // exact base fee, no tip, on fixed-fee chains such as Humanode) is applied once,
+  // here. On market chains it passes every call through untouched.
+  const walletClient = baseWallet
+    ? withFeePolicy(baseWallet, publicClient, getDeployment)
+    : undefined
   /**
    * Resolve the deployment from the wallet/provider's LIVE chain (`eth_chainId`), not the
    * construction-time `publicClient.chain.id`. A mutable EIP-1193 provider can switch
@@ -1556,6 +1564,16 @@ export {
   type EfsTransports,
   type EfsViewRevision,
 } from './chain/deployments.js'
+export {
+  feeModelOf,
+  fixedFeeFields,
+  FIXED_FEE_CHAIN_IDS,
+  HUMANODE_CHAIN_ID,
+  HUMANODE_TESTNET5_CHAIN_ID,
+  isFixedFeeChain,
+  type EfsFeeModel,
+  type FeeBlockReader,
+} from './chain/fees.js'
 export * from './errors.js'
 export type {
   AccountProfile,
