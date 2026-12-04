@@ -702,6 +702,7 @@ function numericCode(err: unknown): number | undefined {
 
 const EXECUTION_REVERTED_CODE = 3
 const INTERNAL_RPC_ERROR_CODE = -32603
+const INVALID_INPUT_RPC_ERROR_CODE = -32000
 // Geth/reth say `execution reverted`; Hardhat/Ganache say `VM Exception while
 // processing transaction: reverted ...` (with `data: '0x'` for a reason-less
 // revert).
@@ -715,6 +716,53 @@ function isAbiRevertData(raw: unknown): boolean {
   if (typeof raw !== 'string' || !isHex(raw, { strict: true })) return false
   const n = size(raw)
   return n >= 4 && (n - 4) % 32 === 0
+}
+
+/** `true` when `code` is on any error in `err`'s cause chain. Cycle-guarded. */
+function chainHasCode(err: unknown, code: number): boolean {
+  const seen = new Set<unknown>()
+  let cur: unknown = err
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur)
+    if ((cur as { code?: unknown }).code === code) return true
+    cur = (cur as { cause?: unknown }).cause
+  }
+  return false
+}
+
+/** `true` when the failure came from a SIMULATION call (`eth_estimateGas` /
+ * `eth_call`), which cannot broadcast. viem wraps those as EstimateGas/
+ * CallExecutionError; a local account signs and sends only after its estimate. */
+function fromSimulation(err: BaseError): boolean {
+  return (
+    err.walk((e) => e instanceof EstimateGasExecutionError || e instanceof CallExecutionError) !==
+    null
+  )
+}
+
+/**
+ * `true` for a revert the SEND itself answered with JSON-RPC `-32000` (Invalid input):
+ * not from a simulation call and with no EIP-1474 revert code 3. That is not proof
+ * nothing was broadcast: `-32000` is exactly what makes viem retry the send as
+ * `wallet_sendTransaction` and throw the RETRY's answer, so a first send answered
+ * 'already known' (in the mempool) and a retry that reverts against pending state
+ * surfaces as this same revert. A MetaMask `-32603` wrapper is unaffected (viem does
+ * not retry on it, and the -32000 there is nested in `data`, not on the chain).
+ */
+function sendAnsweredInvalidInput(err: BaseError): boolean {
+  return (
+    !fromSimulation(err) &&
+    chainHasCode(err, INVALID_INPUT_RPC_ERROR_CODE) &&
+    !chainHasCode(err, EXECUTION_REVERTED_CODE)
+  )
+}
+
+/** The decoded revert's words as a NOT-definite RpcError (see sendAnsweredInvalidInput). */
+function sendAnsweredRevert(decoded: EfsError, err: unknown): RpcError {
+  return new RpcError(
+    `${decoded.shortMessage} The node answered the send itself with this revert, so whether it was broadcast is not proven.`,
+    err,
+  )
 }
 
 /** The first ABI-shaped revert payload (see {@link isAbiRevertData}) on a string
@@ -891,7 +939,13 @@ export function classifyError(err: unknown): EfsError {
     const revert = err.walk((e) => e instanceof ContractFunctionRevertedError)
     if (revert instanceof ContractFunctionRevertedError) {
       const internal = internalErrorWithoutRevert(revert)
-      if (internal === undefined) return fromRevert(revert, err)
+      if (internal === undefined) {
+        const decoded = fromRevert(revert, err)
+        // viem's getContractError also builds this for a `-32000` whose details say
+        // "execution reverted" with data (Geth over HTTP). Answered by the SEND itself,
+        // that is not proof (see sendAnsweredInvalidInput); keep the decoded words.
+        return sendAnsweredInvalidInput(err) ? sendAnsweredRevert(decoded, err) : decoded
+      }
       // viem SYNTHESIZED this "revert" from a bare `-32603 Internal JSON-RPC
       // error` (its getContractError treats any -32603 with a message as a
       // revert). MetaMask wraps node send errors this way — e.g. `{ code:
@@ -911,22 +965,22 @@ export function classifyError(err: unknown): EfsError {
     // is exactly what makes viem retry as `wallet_sendTransaction` and throw the
     // RETRY's answer, so the revert may be the retry's while the first send (say,
     // 'already known') sits in the mempool.
-    if (err.walk((e) => e instanceof ExecutionRevertedError) !== null) {
-      const data = revertDataInChain(err)
+    // (This rests on viem's own send/estimate flow. A caller's custom wallet wrapper that
+    // estimates AFTER sending would break it; the SDK's clients do not.)
+    const executionReverted = err.walk((e) => e instanceof ExecutionRevertedError)
+    if (executionReverted !== null) {
+      // Read the bytes from the revert's OWN cause chain (the node's RpcRequestError),
+      // never from an outer wrapper: an outer error carrying the request's calldata
+      // (selector + words) would look like revert data.
+      const data = revertDataInChain(executionReverted)
       if (data !== undefined) {
         const decoded = fromRevert(
           new ContractFunctionRevertedError({ abi: easAbi, data, functionName: 'unknown' }),
           err,
         )
-        const simulated =
-          err.walk(
-            (e) => e instanceof EstimateGasExecutionError || e instanceof CallExecutionError,
-          ) !== null
-        if (simulated) return decoded
-        return new RpcError(
-          `${decoded.shortMessage} The node answered the send itself with this revert, so whether it was broadcast is not proven.`,
-          err,
-        )
+        // Definite only from a simulation call, or with the EIP-1474 revert code 3.
+        if (fromSimulation(err) || chainHasCode(err, EXECUTION_REVERTED_CODE)) return decoded
+        return sendAnsweredRevert(decoded, err)
       }
     }
   }

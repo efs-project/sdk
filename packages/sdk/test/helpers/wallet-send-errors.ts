@@ -216,12 +216,13 @@ const LOCAL_TEST_KEY = `0x${'11'.repeat(32)}` as const
 
 /**
  * The error viem surfaces from `writeContract` for a LOCAL account (viem signs) when the
- * node's `eth_estimateGas` throws `estimateErr`. A local account only calls
- * `eth_sendRawTransaction` after the estimate succeeds, so nothing is ever sent here;
- * `sends` counts raw sends to prove it.
+ * node's `eth_estimateGas` throws `estimateErr` (or, with `estimateErr` undefined, the estimate
+ * succeeds and `eth_sendRawTransaction` throws `sendRawErr`). A local account only calls
+ * `eth_sendRawTransaction` after the estimate succeeds; `sends` counts raw sends.
  */
 export async function viemLocalEstimateError(
-  estimateErr: WalletSendError,
+  estimateErr: WalletSendError | undefined,
+  sendRawErr?: WalletSendError,
 ): Promise<{ err: unknown; sends: number }> {
   let sends = 0
   const provider = {
@@ -237,9 +238,13 @@ export async function viemLocalEstimateError(
           hash: `0x${'1'.repeat(64)}`,
         }
       }
-      if (method === 'eth_estimateGas') throw rawProviderError(estimateErr)
+      if (method === 'eth_estimateGas') {
+        if (estimateErr !== undefined) throw rawProviderError(estimateErr)
+        return '0x5208'
+      }
       if (method === 'eth_sendRawTransaction') {
         sends += 1
+        if (sendRawErr !== undefined) throw rawProviderError(sendRawErr)
         return `0x${'2'.repeat(64)}`
       }
       // eth_fillTransaction and anything else: unsupported, so viem fills locally.

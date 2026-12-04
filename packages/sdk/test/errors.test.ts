@@ -1,8 +1,14 @@
 import {
+  http,
+  type BaseError,
+  CallExecutionError,
   ContractFunctionRevertedError,
   ProviderRpcError,
+  RpcRequestError,
   UserRejectedRequestError,
   RpcError as ViemRpcError,
+  createPublicClient,
+  createWalletClient,
   encodeErrorResult,
   stringToHex,
   toFunctionSelector,
@@ -491,6 +497,17 @@ describe("Geth -32000 'execution reverted' with revert data (viem's ExecutionRev
       expect(isDefiniteSendRefusal(err)).toBe(true)
     })
 
+    it('a local account whose eth_sendRawTransaction itself reverts stays not-definite', async () => {
+      const { err, sends } = await viemLocalEstimateError(undefined, {
+        code: -32000,
+        message: 'execution reverted',
+        data: ERROR_STRING_REVERT,
+      })
+      expect(sends).toBe(1)
+      expect(classifyError(err).code).toBe('RpcError')
+      expect(isDefiniteSendRefusal(err)).toBe(false)
+    })
+
     it('no revert data → stays RpcError (text alone is not decoded)', async () => {
       const { err, sends } = await viemLocalEstimateError({
         code: -32000,
@@ -499,5 +516,78 @@ describe("Geth -32000 'execution reverted' with revert data (viem's ExecutionRev
       expect(sends).toBe(0)
       expect(classifyError(err).code).toBe('RpcError')
     })
+  })
+})
+
+describe('Geth -32000 over the real http() transport (RpcRequestError carries the data)', () => {
+  const INVALID_SCHEMA = toFunctionSelector('InvalidSchema()')
+  /** A viem public client whose node answers every JSON-RPC call with `error`. */
+  const nodeAnswering = (error: { code: number; message: string; data?: string }) =>
+    createPublicClient({
+      chain: sepolia,
+      transport: http('http://127.0.0.1:1', {
+        retryCount: 0,
+        fetchFn: async (_url, init) => {
+          const { id } = JSON.parse(String(init?.body)) as { id: number }
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id, error }), {
+            headers: { 'content-type': 'application/json' },
+          })
+        },
+      }),
+    })
+  const geth = { code: -32000, message: 'execution reverted', data: INVALID_SCHEMA }
+
+  it('eth_estimateGas (EstimateGasExecutionError) → SchemaMismatch, definite', async () => {
+    const err = await nodeAnswering(geth)
+      .estimateGas({ account: ACCOUNT, to: ACCOUNT, data: '0x' })
+      .catch((e: unknown) => e)
+    expect((err as BaseError).walk((e) => e instanceof RpcRequestError)).toBeInstanceOf(
+      RpcRequestError,
+    )
+    expect(classifyError(err)).toBeInstanceOf(SchemaMismatchError)
+    expect(isDefiniteSendRefusal(err)).toBe(true)
+  })
+
+  it('eth_call (CallExecutionError) → SchemaMismatch, definite', async () => {
+    const err = await nodeAnswering(geth)
+      .call({ account: ACCOUNT, to: ACCOUNT, data: '0x' })
+      .catch((e: unknown) => e)
+    expect((err as BaseError).walk((e) => e instanceof CallExecutionError)).toBeInstanceOf(
+      CallExecutionError,
+    )
+    expect(classifyError(err)).toBeInstanceOf(SchemaMismatchError)
+    expect(isDefiniteSendRefusal(err)).toBe(true)
+  })
+
+  it('eth_sendTransaction over http → RpcError, not definite', async () => {
+    const wallet = createWalletClient({
+      chain: sepolia,
+      account: ACCOUNT,
+      transport: http('http://127.0.0.1:1', {
+        retryCount: 0,
+        fetchFn: async (_url, init) => {
+          const { id, method } = JSON.parse(String(init?.body)) as { id: number; method: string }
+          const body =
+            method === 'eth_chainId'
+              ? { jsonrpc: '2.0', id, result: '0xaa36a7' }
+              : method === 'eth_sendTransaction'
+                ? { jsonrpc: '2.0', id, error: geth }
+                : { jsonrpc: '2.0', id, error: { code: -32601, message: 'method not found' } }
+          return new Response(JSON.stringify(body), {
+            headers: { 'content-type': 'application/json' },
+          })
+        },
+      }),
+    })
+    const err = await wallet
+      .writeContract({
+        address: '0xC2679fBD37d54388Ce493F1DB75320D236e1815e',
+        abi: easAbi,
+        functionName: 'multiAttest',
+        args: [[]],
+      })
+      .catch((e: unknown) => e)
+    expect(classifyError(err).code).toBe('RpcError')
+    expect(isDefiniteSendRefusal(err)).toBe(false)
   })
 })
