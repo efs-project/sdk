@@ -1,0 +1,8 @@
+tx #37: multiAttest [1 mirror + 3 anchor + 3 property] (write 4 KiB, https mirror, new root folder); first PROPERTY value "application/octet-stream"
+as captured          16577860 gas  0x1  fits at 2^24: yes  (headroom 199356)
+URI +32 B            16689396 gas  0x1  fits at 2^24: yes  (headroom 87820)
+URI +64 B            16800930 gas  0x1  fits at 2^24: no  (headroom -23714)
+URI +128 B           17024012 gas  0x1  fits at 2^24: no  (headroom -246796)
+URI +512 B           18362451 gas  0x1  fits at 2^24: no  (headroom -1585235)
+contentType +32 B    16688742 gas  0x1  fits at 2^24: yes  (headroom 88474)
+contentType +64 B    16799636 gas  0x1  fits at 2^24: no  (headroom -22420)
