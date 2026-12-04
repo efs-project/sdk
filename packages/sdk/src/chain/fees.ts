@@ -17,12 +17,18 @@
  * prediction offers too little and the transaction never mines.
  *
  * The `fixed` policy pays exactly the latest block's `baseFeePerGas` with no
- * tip: `maxFeePerGas = baseFee`, `maxPriorityFeePerGas = 0`. Applied to every
- * SDK send (`writeContract`, `sendTransaction`, `deployContract`) unless the
- * caller already set its own fee fields.
+ * tip: `maxFeePerGas = baseFee`, `maxPriorityFeePerGas = 0` (or `gasPrice =
+ * baseFee` for a caller's `legacy`/`eip2930` send). Applied to every SDK send
+ * (`writeContract`, `sendTransaction`, `deployContract`) unless the caller
+ * already set its own fee fields.
+ *
+ * `fixed` is only correct where the base fee does not move block to block. On a
+ * fee-market chain (Sepolia, mainnet) a transaction priced at exactly the base
+ * fee with no tip is stranded by the next base-fee rise.
  */
 
 import type { Chain, Transport, WalletClient } from 'viem'
+import { FeeQuoteFailed } from '../errors.js'
 import type { EfsDeployment } from './deployments.js'
 
 /** How the SDK prices a transaction on a chain. `market`: leave fees to viem or
@@ -36,17 +42,23 @@ export const HUMANODE_TESTNET5_CHAIN_ID = 14853
 
 /** Chains known to charge a fixed base fee. A deployment record for one of
  * these gets the `fixed` policy even when it does not say so (a caller's
- * `deployments` override is the usual way a Humanode record arrives). */
-export const FIXED_FEE_CHAIN_IDS: ReadonlySet<number> = new Set([
+ * `deployments` override is the usual way a Humanode record arrives). Frozen:
+ * the list is read, never extended at runtime (set `fees` on a record instead). */
+export const FIXED_FEE_CHAIN_IDS: readonly number[] = Object.freeze([
   HUMANODE_CHAIN_ID,
   HUMANODE_TESTNET5_CHAIN_ID,
 ])
+
+/** `true` for a chain known to charge a fixed base fee ({@link FIXED_FEE_CHAIN_IDS}). */
+export function isFixedFeeChain(chainId: number): boolean {
+  return FIXED_FEE_CHAIN_IDS.includes(chainId)
+}
 
 /** The fee policy for a deployment: its own `fees` field, else `fixed` for a
  * known fixed-fee chain, else `market`. */
 export function feeModelOf(deployment: Pick<EfsDeployment, 'chainId' | 'fees'>): EfsFeeModel {
   if (deployment.fees !== undefined) return deployment.fees
-  return FIXED_FEE_CHAIN_IDS.has(deployment.chainId) ? 'fixed' : 'market'
+  return isFixedFeeChain(deployment.chainId) ? 'fixed' : 'market'
 }
 
 /** The block read {@link fixedFeeFields} needs (a viem `PublicClient` satisfies it). */
@@ -75,16 +87,35 @@ function hasOwnFees(args: unknown): boolean {
   )
 }
 
+/** True for a send whose caller asked for a transaction type that carries a
+ * single `gasPrice` instead of the EIP-1559 fee pair. */
+function isGasPriceType(args: unknown): boolean {
+  if (typeof args !== 'object' || args === null) return false
+  const type = (args as { type?: unknown }).type
+  return type === 'legacy' || type === 'eip2930'
+}
+
 const PRICED_SENDS = new Set<PropertyKey>(['writeContract', 'sendTransaction', 'deployContract'])
 
 /**
  * Wrap a wallet client so every SDK send follows the deployment's fee policy.
  * Under `market` (the default for every chain but the fixed-fee ones) the
  * wrapper passes each call through untouched. Under `fixed` it adds
- * {@link fixedFeeFields} to any send the caller did not price itself. The
- * policy is read per call, so a deployment override or chain switch is
- * reflected; a deployment that cannot be resolved leaves the call untouched
- * (the send's own chain guard reports it).
+ * {@link fixedFeeFields} to any send the caller did not price itself (as
+ * `gasPrice` when the caller asked for a `legacy` or `eip2930` transaction).
+ *
+ * The policy is resolved per call. That is cheap, but it does NOT track a chain
+ * switch: `deployment` is the client's fixed resolution (construction chain +
+ * `deployments` override), and the send's own chain guard reports a drift. A
+ * deployment that cannot be resolved leaves the call untouched for the same
+ * guard to report.
+ *
+ * A failed base-fee read throws {@link FeeQuoteFailed} (a definite refusal:
+ * the wallet was never called) with the read's error as its `cause`.
+ *
+ * Only the three send methods are wrapped. `wallet.extend(...)` returns a NEW,
+ * unwrapped client; the SDK never calls it, and a caller that extends the
+ * wrapped wallet gets no fee policy on the result.
  */
 export function withFeePolicy<W extends WalletClient<Transport, Chain | undefined>>(
   wallet: W,
@@ -105,8 +136,17 @@ export function withFeePolicy<W extends WalletClient<Transport, Chain | undefine
           // own chain/deployment guard raises the real error.
         }
         if (model !== 'fixed' || hasOwnFees(args)) return send(args)
-        const fees = await fixedFeeFields(blocks)
-        return send(fees === undefined ? args : { ...(args as object), ...fees })
+        let fees: Awaited<ReturnType<typeof fixedFeeFields>>
+        try {
+          fees = await fixedFeeFields(blocks)
+        } catch (cause) {
+          // Nothing has been sent: report a definite refusal, not an
+          // unknown send (errors.ts DEFINITE_SEND_REFUSALS).
+          throw new FeeQuoteFailed(cause)
+        }
+        if (fees === undefined) return send(args)
+        const priced = isGasPriceType(args) ? { gasPrice: fees.maxFeePerGas } : fees
+        return send({ ...(args as object), ...priced })
       }
     },
   }) as W

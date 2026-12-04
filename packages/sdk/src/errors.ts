@@ -93,6 +93,9 @@ export type EfsErrorCode =
   | 'ContractReverted'
   /** A JSON-RPC transport/server error (EIP-1474 `-32xxx`). */
   | 'RpcError'
+  /** The fixed-fee policy (ADR-0023) could not read the latest block's base fee
+   * to price a send. Raised BEFORE the send, so nothing was broadcast. */
+  | 'FeeQuoteFailed'
   | (string & Record<never, never>)
 
 export type EfsErrorOptions = { code?: EfsErrorCode; cause?: unknown; details?: string }
@@ -591,6 +594,20 @@ export class RpcError extends EfsError {
   }
 }
 
+/** On a fixed-fee chain (ADR-0023) the SDK prices each send from the latest
+ * block's `baseFeePerGas`. That read failed (a transport error, a `-32005` rate
+ * limit, …), so the send was never attempted: nothing was broadcast and a retry
+ * is safe. The read's own error is the `cause`. */
+export class FeeQuoteFailed extends EfsError {
+  override name = 'FeeQuoteFailed'
+  constructor(cause: unknown) {
+    super(
+      'EFS: could not read the latest base fee to price this transaction on a fixed-fee chain (ADR-0023). Nothing was sent; retry once the RPC answers.',
+      { code: 'FeeQuoteFailed', cause },
+    )
+  }
+}
+
 /** Pull a numeric EIP-1193/1474 error code off an error or ANY error in its
  * `cause` chain. viem wraps provider errors (e.g. a `UserRejectedRequestError`
  * carrying `4001`) under contract/transaction errors, so the code is often on a
@@ -641,6 +658,11 @@ const DEFINITE_SEND_REFUSALS: ReadonlySet<string> = new Set([
   'WrongChain',
   'InvalidArgument',
   'WalletRequired',
+  // The fixed-fee policy's base-fee read (ADR-0023) runs INSIDE the wrapped
+  // send but BEFORE it: when it fails, the wallet was never called, so no
+  // transaction exists. Without this entry a failed `eth_getBlockByNumber`
+  // (transport loss, rate limit) would read as "may still mine".
+  'FeeQuoteFailed',
   // NOTE (r3741791441): `RpcError` is deliberately ABSENT. A JSON-RPC error
   // response proves only that the node ANSWERED — not that nothing was
   // broadcast. `-32000: already known` / `nonce too low` / `replacement

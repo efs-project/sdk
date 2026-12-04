@@ -129,7 +129,12 @@ export type EfsDeployment = {
   views?: EfsViewRevision
   /** How the SDK prices sends on this chain (ADR-0023). Omitted: `fixed` on a
    * known fixed-fee chain (Humanode), else `market` (fees left to viem/the
-   * wallet, as before). */
+   * wallet, as before).
+   *
+   * Set `fixed` ONLY for a chain whose base fee does not move block to block.
+   * `fixed` prices every send at exactly the latest base fee with no tip; on a
+   * fee-market chain such as Sepolia the next base-fee rise strands that
+   * transaction in the pool. */
   fees?: EfsFeeModel
 }
 

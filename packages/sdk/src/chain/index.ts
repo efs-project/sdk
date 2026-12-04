@@ -21,5 +21,7 @@ export {
   FIXED_FEE_CHAIN_IDS,
   HUMANODE_CHAIN_ID,
   HUMANODE_TESTNET5_CHAIN_ID,
+  isFixedFeeChain,
   type EfsFeeModel,
+  type FeeBlockReader,
 } from './fees.js'
