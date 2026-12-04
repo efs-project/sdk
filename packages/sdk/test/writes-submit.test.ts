@@ -1794,9 +1794,7 @@ describe('submitWriteTier1 — per-chain gas ceiling (maxBatchGas, ADR-0024)', (
 
   it('without a ceiling notSentRefs is always empty (the layer goes whole)', async () => {
     const plan = buildFileWriteGraph(bytesInput)
-    const err = await submitWriteTier1(plan, makeMockChain({ revertOnCall: 2 }).ctx).catch(
-      (e) => e,
-    )
+    const err = await submitWriteTier1(plan, makeMockChain({ revertOnCall: 2 }).ctx).catch((e) => e)
     expect(err).toBeInstanceOf(WriteNotSentError)
     expect((err as WriteNotSentError).notSentRefs).toEqual([])
   })
@@ -1848,7 +1846,9 @@ describe('submitWriteTier1 — per-chain gas ceiling (maxBatchGas, ADR-0024)', (
       maxMirrorUriBytes: 3_000,
     }).catch((e) => e)
     expect((err as { code?: string }).code).toBe('InvalidArgument')
-    expect(String((err as Error).message)).toMatch(/mirror:0.*3020-byte URI, over this chain's 3000-byte limit/)
+    expect(String((err as Error).message)).toMatch(
+      /mirror:0.*3020-byte URI, over this chain's 3000-byte limit/,
+    )
     expect(sent).toHaveLength(0)
     expect(estimates).toHaveLength(0)
     // At the cap it passes.
