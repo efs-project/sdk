@@ -781,16 +781,20 @@ function internalErrorWithoutRevert(revert: ContractFunctionRevertedError): stri
 /**
  * Render a decoded custom error's arguments for a headline: `(0xabc…, 3)`. UIDs,
  * addresses, numbers and booleans are what EFS/EAS errors carry, and they say which
- * record failed. A string argument is shown only by its length: resolver errors can
- * echo a caller's URI, and a URI can carry credentials (the full decoded args stay
- * on `.cause`). Empty when there are no arguments; capped at 240 characters.
+ * record failed. A string, or hex of any other width (a `bytes` value), is shown only
+ * by its length: resolver errors can echo a caller's URI, and a URI can carry
+ * credentials (the full decoded args stay on `.cause`). Empty when there are no arguments; capped at 240 characters.
  */
 function revertArgs(args: readonly unknown[] | undefined): string {
   if (args === undefined || args.length === 0) return ''
   const one = (a: unknown): string => {
     if (typeof a === 'bigint' || typeof a === 'number' || typeof a === 'boolean') return String(a)
     if (typeof a === 'string') {
-      return /^0x[0-9a-fA-F]{0,64}$/.test(a) ? a : `<string, ${a.length} chars>`
+      // Only address- and bytes32-width hex prints (UIDs, schemas, accounts). Other hex
+      // is a `bytes` value that could hold encoded text such as a URI: length only.
+      if (/^0x(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(a)) return a
+      if (/^0x(?:[0-9a-fA-F]{2})*$/.test(a)) return `<bytes, ${(a.length - 2) / 2}>`
+      return `<string, ${a.length} chars>`
     }
     return '…'
   }
@@ -811,8 +815,10 @@ function fromRevert(revert: ContractFunctionRevertedError, original: unknown): E
   // EAS surfaces schema problems as `InvalidSchema`; map that to the existing
   // SchemaMismatch code so the typed-tree contract (ADR-0007) holds end to end.
   if (errorName === 'InvalidSchema' || /invalid schema/i.test(reason ?? '')) {
+    // Fixed text either way: a reason-text match may be arbitrary node/contract text, so
+    // it is not echoed (it stays on `.cause`).
     const said =
-      errorName === 'InvalidSchema' ? 'InvalidSchema' : `"${String(reason).slice(0, 120)}"`
+      errorName === 'InvalidSchema' ? 'InvalidSchema' : 'a reason naming an invalid schema'
     return new SchemaMismatchError(
       `The on-chain EAS schema does not match what the SDK expected (revert: ${said}).`,
       original,

@@ -119,6 +119,7 @@ describe('classifyError (ADR-0007 classifier)', () => {
 
   it('a named custom error keeps its arguments in the headline; strings show only a length', () => {
     const uid = `0x${'ab'.repeat(32)}`
+    const ADDR = `0x${'12'.repeat(20)}`
     const revert = new ContractFunctionRevertedError({
       abi: [{ type: 'error', name: 'SomeCustomError', inputs: [] }],
       functionName: 'attest',
@@ -127,14 +128,14 @@ describe('classifyError (ADR-0007 classifier)', () => {
     Object.defineProperty(revert, 'data', {
       value: {
         errorName: 'NotAnchorUID',
-        args: [uid, 7n, true, 'https://user:secret@example.org/x', [1n]],
+        args: [uid, 7n, true, 'https://user:secret@example.org/x', [1n], '0x6869', ADDR],
       },
       configurable: true,
     })
     const out = classifyError(revert)
     expect(out).toBeInstanceOf(ContractReverted)
     expect(out.shortMessage).toBe(
-      `Contract reverted with NotAnchorUID(${uid}, 7, true, <string, 33 chars>, …).`,
+      `Contract reverted with NotAnchorUID(${uid}, 7, true, <string, 33 chars>, …, <bytes, 2>, ${ADDR}).`,
     )
     expect(out.shortMessage).not.toContain('secret')
   })
@@ -152,7 +153,7 @@ describe('classifyError (ADR-0007 classifier)', () => {
     expect(classifyError(revert).shortMessage).toBe('Contract reverted with AlreadyRevoked.')
   })
 
-  it('an InvalidSchema revert is a definite send refusal; a reason-text match names the reason', () => {
+  it('an InvalidSchema revert is a definite send refusal; a reason-text match is not echoed', () => {
     const revert = new ContractFunctionRevertedError({
       abi: easAbi,
       functionName: 'attest',
@@ -171,7 +172,8 @@ describe('classifyError (ADR-0007 classifier)', () => {
     })
     const out = classifyError(byReason)
     expect(out).toBeInstanceOf(SchemaMismatchError)
-    expect(out.shortMessage).toContain('(revert: "Invalid schema for this resolver")')
+    expect(out.shortMessage).toContain('(revert: a reason naming an invalid schema)')
+    expect(out.shortMessage).not.toContain('this resolver')
   })
 
   it('wraps an unrecognized plain Error in a generic EfsError, preserving cause', () => {
@@ -276,6 +278,28 @@ describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-sen
         expect(out).toBeInstanceOf(EasSendUnknown)
         expect(sends).toBe(1)
       })
+    })
+  }
+
+  // An "invalid schema" phrase inside a -32603 wrapper is node/wallet TEXT, not a decoded
+  // InvalidSchema revert: it must not become SchemaMismatch (a definite refusal) while the
+  // tx may sit in the mempool. Guards the revert-evidence gate fromRevert relies on.
+  for (const shape of [
+    { code: -32603, message: 'invalid schema', data: { code: -32000, message: 'already known' } },
+    {
+      code: -32603,
+      message: 'Internal JSON-RPC error.',
+      data: { code: -32000, message: 'invalid schema' },
+    },
+    { code: -32603, message: 'Internal JSON-RPC error.', data: 'already known: invalid schema' },
+  ] as WalletSendError[]) {
+    it(`-32603 carrying "invalid schema" text stays not-definite (${JSON.stringify(shape.data)})`, async () => {
+      const err = await viemSendError(shape)
+      expect(classifyError(err).code).not.toBe('SchemaMismatch')
+      expect(isDefiniteSendRefusal(err)).toBe(false)
+      const { out, sends } = await easAttestError(shape)
+      expect(out).toBeInstanceOf(EasSendUnknown)
+      expect(sends).toBe(1)
     })
   }
 
