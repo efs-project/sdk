@@ -1147,6 +1147,7 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
         } as unknown as FileWriteContext
         return writeFileTier1(path, content, ctx, opts)
       },
+      // When implemented, start with `assertContentBytes(content, 'EFS preview')` as write does.
       preview: async (_path, _content) => {
         throw new NotImplemented('efs.fs.preview()', {
           alternative:

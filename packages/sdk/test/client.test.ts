@@ -11,6 +11,7 @@
 
 import type { Address, Chain } from 'viem'
 import { describe, expect, expectTypeOf, it } from 'vitest'
+import { hashContent } from '../src/content/hash.js'
 import {
   DeploymentNotFound,
   type DeploymentsMap,
@@ -136,6 +137,17 @@ describe('fs.write — content must be a Uint8Array', () => {
     // this chain), the same as a local Uint8Array.
     await expect(efs.fs.write('/x', foreign)).rejects.toThrow(DeploymentNotFound)
     await expect(efs.fs.write('/x', Buffer.from('hi'))).rejects.toThrow(DeploymentNotFound)
+    // ...and it hashes like a local array, so the write it reaches would work end to end.
+    const bytes = runInNewContext('new Uint8Array([104, 105])') as Uint8Array
+    expect(hashContent(bytes)).toBe(hashContent(new Uint8Array([104, 105])))
+  })
+
+  it('an object that only spoofs the Uint8Array tag is refused', async () => {
+    const spoof = { [Symbol.toStringTag]: 'Uint8Array', length: 2, byteLength: 2 }
+    const e = await writable()
+      .fs.write('/x', spoof)
+      .catch((x: unknown) => x)
+    expect((e as EfsError).code).toBe('InvalidArgument')
   })
 })
 

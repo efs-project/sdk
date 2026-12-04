@@ -62,7 +62,7 @@
  *
  * {@link LOCAL_TRANSPORTS} is the SDK-consumable map: it is keyed by the SDK's URI-scheme strings
  * (`web3`, `arweave`, `ipfs`, `magnet`, `https` — the `TRANSPORT` allowlist in `mirror/transport.ts`,
- * which the write path uses via `transports[schemeOf(uri)]`), so `web3` maps to the on-chain anchor
+ * which the write path uses via `transports[uriScheme(uri)]`), so `web3` maps to the on-chain anchor
  * named `onchain`. There is no on-chain `data` anchor, so the inline `data:` scheme is intentionally
  * absent (a `data:` write must pass `opts.transportDefinition`). {@link LOCAL_TRANSPORT_ANCHORS}
  * records EVERY on-chain anchor by its literal `/transports/<name>` path segment plus the `/transports`
@@ -162,7 +162,7 @@ export const LOCAL_TRANSPORT_ANCHORS = {
 
 /**
  * SDK-consumable transports map (the `EfsDeployment.transports` shape). Keyed by the SDK's URI-scheme
- * strings (`mirror/transport.ts` → `TRANSPORT`): the write path resolves `transports[schemeOf(uri)]`.
+ * strings (`mirror/transport.ts` → `TRANSPORT`): the write path resolves `transports[uriScheme(uri)]`.
  * `web3` maps to the on-chain `/transports/onchain` anchor; `ar://` URIs resolve as `arweave`. The
  * inline `data:` scheme has no on-chain anchor, so it is intentionally omitted.
  */

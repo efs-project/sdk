@@ -333,7 +333,7 @@ export interface FileWriteContext {
  * Refuse content that is not a `Uint8Array` with a typed `InvalidArgument`, before any
  * other check. A plain-JS caller passing a string (or an ArrayBuffer, a Blob, an
  * array of numbers) otherwise fails deep in hashing with a raw `TypeError`
- * ("Cannot convert undefined to a BigInt"). The tag check (not `instanceof`) also
+ * ("Cannot convert undefined to a BigInt"). The view-and-tag check (not `instanceof`) also
  * accepts a `Uint8Array` from another realm (an iframe, a worker, jsdom), and a
  * Node `Buffer`, which is a `Uint8Array`.
  */
@@ -341,7 +341,15 @@ export function assertContentBytes(
   content: unknown,
   verb = 'EFS write',
 ): asserts content is Uint8Array {
-  if (Object.prototype.toString.call(content) === '[object Uint8Array]') return
+  // `ArrayBuffer.isView` reads the internal slot (works across realms) and refuses an
+  // object that only spoofs `Symbol.toStringTag`; the tag then picks Uint8Array out of
+  // the other views (a Uint8ClampedArray or a DataView is refused).
+  if (
+    ArrayBuffer.isView(content) &&
+    Object.prototype.toString.call(content) === '[object Uint8Array]'
+  ) {
+    return
+  }
   // `string`, `undefined`, `null`, or the object's tag (`ArrayBuffer`, `Array`, `Blob`...).
   const got =
     content === null
