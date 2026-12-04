@@ -79,6 +79,13 @@ The SDK never emits a bare `'verified'` that an attacker's lens could satisfy.
   `malformed-claim` and `no-claim` return at once (no other source can verify
   against them). The declared-`size` check stays post-fetch: hash-matching bytes
   are unique, so a size disagreement is a claim defect no other mirror can fix.
+- **A bad gateway entry costs only that gateway.** Every gateway list
+  (`ipfsGateways`, `arweaveGateways`, `swarmGateways`) builds its URL by setting the
+  path on the gateway's own origin, so a base path can never move the request to
+  another host. An `ipfsGateways`/`arweaveGateways` entry that is not an http(s) URL,
+  or whose base path starts with `//`, is skipped with an attempt naming it by position
+  (`ipfsGateways[1] skipped: …`) and the other gateways are still tried.
+  (`swarmGateways` is validated up front instead, see Swarm below.)
 - **No transport trust:** ignore the HTTP `Content-Type`; use the lens-resolved
   `contentType` PROPERTY only. A CID is a *locator*, never a verification input in
   the engine (a raw CIDv1 shares the canonical digest; dag-pb/chunked CIDs do not).
@@ -105,9 +112,10 @@ const bytes = await efs.fs.readBytes('/docs/readme.txt', {
   any mirror: a gateway that fails, redirects or serves bytes that don't match the claim
   is skipped and the next gateway, then the next mirror, is tried (ADR-0020). Gateways
   are third parties that see what you read and from where.
-- Gateway URLs may carry a base path (`https://gw.example/bee`); credentials, a query or
-  a fragment are refused before any request, as `InvalidArgument`. A local node over
-  `http://localhost:1633` needs `allowInsecureHttp` and `allowPrivateHosts`.
+- Gateway URLs may carry a base path (`https://gw.example/bee`); credentials, a query, a
+  fragment or a base path starting with `//` (or `\`) are refused before any request, as
+  `InvalidArgument`. A local node over `http://localhost:1633` needs `allowInsecureHttp`
+  and `allowPrivateHosts`.
 - `transports` restricts **and** orders the mirrors tried: `transports: ['bzz']` (or
   `['swarm']`) reads ONLY Swarm mirrors. To prefer Swarm without dropping the others,
   list them too, e.g. `['bzz', 'web3', 'ipfs', 'https']`, or leave it unset.

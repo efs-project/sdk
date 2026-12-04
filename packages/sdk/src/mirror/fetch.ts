@@ -24,6 +24,7 @@ import { type ContentHash, type VerificationStatus, verifyContent } from '../con
 import type { TransportName } from '../types.js'
 import { type SsrfGuardOptions, checkSsrf } from './ssrf.js'
 import {
+  type GatewayCandidate,
   type ResolveOptions,
   type ResolvedTransport,
   TRANSPORT,
@@ -537,15 +538,17 @@ export async function fetchVerified(
       }
     }
 
-    // Expand to candidate URLs (may throw for web3:// - the clear seam).
-    let urls: URL[]
+    // Expand to candidate URLs, one per gateway (may throw for web3:// - the clear
+    // seam - or for a fault of the mirror itself). A gateway that cannot be built
+    // is a skipped candidate: it costs that gateway, never the other gateways.
+    let candidates: GatewayCandidate[]
     try {
-      urls = resolved.httpUrls(opts)
+      candidates = resolved.candidates(opts)
     } catch (err) {
       attempts.push({ uri: safeUri, scheme: resolved.scheme, reason: errMsg(err) })
       continue
     }
-    if (urls.length === 0) {
+    if (candidates.length === 0) {
       attempts.push({
         uri: safeUri,
         scheme: resolved.scheme,
@@ -557,7 +560,17 @@ export async function fetchVerified(
       continue
     }
 
-    for (const url of urls) {
+    for (const candidate of candidates) {
+      const { url, label } = candidate
+      if (url === undefined) {
+        attempts.push({
+          uri: safeUri,
+          url: label,
+          scheme: resolved.scheme,
+          reason: candidate.error,
+        })
+        continue
+      }
       // Plaintext-HTTP guard for EVERY concrete URL — not just direct http:// mirrors
       // and redirects. An `http://` IPFS/Arweave gateway (opts.ipfsGateways/arweaveGateways)
       // resolves to a plaintext URL here, so enforce the same downgrade check before the
@@ -565,7 +578,7 @@ export async function fetchVerified(
       if (url.protocol === 'http:' && opts.allowInsecureHttp !== true) {
         attempts.push({
           uri: safeUri,
-          url: summarizeUri(url.href),
+          url: label,
           scheme: resolved.scheme,
           reason: 'plaintext http URL (set allowInsecureHttp to permit)',
         })
@@ -577,7 +590,7 @@ export async function fetchVerified(
       if (ssrf.blocked) {
         attempts.push({
           uri: safeUri,
-          url: summarizeUri(url.href),
+          url: label,
           scheme: resolved.scheme,
           reason: `SSRF-blocked host (${ssrf.reason})`,
         })
@@ -602,14 +615,14 @@ export async function fetchVerified(
             urlUsed: finalUrl,
             attempts,
           },
-          { uri: safeUri, url: summarizeUri(url.href), scheme: resolved.scheme },
+          { uri: safeUri, url: label, scheme: resolved.scheme },
         )
         if (settled) return settled
         // Mismatch: try the next gateway / mirror (the attempt is already logged).
       } catch (err) {
         attempts.push({
           uri: safeUri,
-          url: summarizeUri(url.href),
+          url: label,
           scheme: resolved.scheme,
           reason: errMsg(err),
         })

@@ -62,8 +62,8 @@ export type ResolveOptions = {
   /** Arweave gateway origins (e.g. `https://arweave.net`), tried in order. */
   arweaveGateways?: readonly string[]
   /** Bee gateway URLs (e.g. `https://bee.example`), tried in order. No public
-   * default. An optional base path is kept; credentials, query and fragment are
-   * refused. `http://` (e.g. a local node at `http://localhost:1633`) also needs
+   * default. An optional base path is kept; credentials, query, fragment and a base
+   * path starting with `//` are refused. `http://` (e.g. a local node at `http://localhost:1633`) also needs
    * `allowInsecureHttp`, and a private host needs `allowPrivateHosts`/`allowHosts`. */
   swarmGateways?: readonly string[]
 }
@@ -192,6 +192,11 @@ export function parseSwarmGateway(value: unknown): URL {
   if (url.search !== '' || url.hash !== '' || /[?#]/.test(value)) {
     throw new TypeError('swarmGateways: an entry contains a query or fragment')
   }
+  if (url.pathname.startsWith('//')) {
+    throw new TypeError(
+      'swarmGateways: an entry has a base path starting with // or \\, which a URL resolver reads as another host',
+    )
+  }
   return url
 }
 
@@ -255,9 +260,22 @@ export type ResolvedTransport = {
    * (no HTTP resolution path here).
    */
   httpUrls(opts?: ResolveOptions): URL[]
+  /**
+   * The same candidates, one per gateway in order, without letting one bad gateway
+   * stop the rest: each is the URL to fetch, or the reason that gateway was skipped
+   * (`httpUrls` throws on the first such gateway instead). `label` is the log-safe
+   * form for attempt records. Throws only for a problem of the mirror itself.
+   */
+  candidates(opts?: ResolveOptions): GatewayCandidate[]
   /** Decoded inline bytes, present only for `data:` URIs. */
   inline?: InlineData
 }
+
+/** One candidate of {@link ResolvedTransport.candidates}: a URL to fetch with its
+ * log-safe `label`, or the `error` that skipped one gateway. */
+export type GatewayCandidate =
+  | { url: URL; label: string; error?: undefined }
+  | { url?: undefined; label: string; error: string }
 
 /** Thrown when a transport is recognized but cannot be resolved to HTTP URLs
  * in this layer (the clear seam for `web3://`). */
@@ -342,30 +360,93 @@ export function uriScheme(uri: string): string | undefined {
   return SCHEME_RE.exec(uri)?.[1]?.toLowerCase()
 }
 
-/** Strip a trailing slash from a gateway origin so we can concatenate paths. */
-function trimGateway(g: string): string {
-  return g.endsWith('/') ? g.slice(0, -1) : g
-}
+/** A gateway entry this SDK cannot build a URL from. It costs that gateway only: the
+ * message names the problem, never the value (a gateway URL can carry a secret). */
+class GatewayRefused extends Error {}
 
 /**
  * Build a gateway URL for `<nsSegments><subpath>` and verify the subpath cannot
- * escape the content-address namespace. `new URL` normalizes `..` AND `%2e%2e`
- * (WHATWG decodes percent-encoded dots during dot-segment removal), so a mirror
- * like `ipfs://cid/%2e%2e/admin` would otherwise resolve to `/admin` on the
- * trusted gateway. We assert the post-normalization pathname still begins with
- * the intended namespace and reject otherwise.
+ * escape the content-address namespace.
+ *
+ * The path is SET on a fresh URL of the gateway's origin rather than resolved as a
+ * relative string, so no base path can re-host the request: resolved against the
+ * origin, `//bee/…` (or `\bee/…`) names the host `bee`. A base path starting with
+ * `//` is refused anyway, since the gateway itself would read it ambiguously.
+ *
+ * `new URL` normalizes `..` AND `%2e%2e` (WHATWG decodes percent-encoded dots during
+ * dot-segment removal), so a mirror like `ipfs://cid/%2e%2e/admin` would otherwise
+ * resolve to `/admin` on the trusted gateway. We assert the post-normalization
+ * pathname still begins with the intended namespace and reject otherwise: that is a
+ * fault of the MIRROR, thrown as {@link UnsupportedUriError}.
  */
-function buildGatewayUrl(gateway: string, nsSegments: string, subpath: string, uri: string): URL {
-  const gw = new URL(trimGateway(gateway))
-  const basePath = gw.pathname.endsWith('/') ? gw.pathname.slice(0, -1) : gw.pathname
-  const nsPath = `${basePath}/${nsSegments}`
-  const u = new URL(`${nsPath}${subpath}`, gw.origin)
+function buildGatewayUrl(
+  gateway: string,
+  nsSegments: string,
+  subpath: string,
+  uri: string,
+): { url: URL; base: string } {
+  let gw: URL
+  try {
+    gw = new URL(gateway)
+  } catch {
+    throw new GatewayRefused('not a valid URL')
+  }
+  if (gw.protocol !== 'https:' && gw.protocol !== 'http:') {
+    throw new GatewayRefused('not an http(s) URL')
+  }
+  if (gw.pathname.startsWith('//')) {
+    throw new GatewayRefused(
+      'its base path starts with // or \\, which a URL resolver reads as another host',
+    )
+  }
+  // Credentials, query and fragment of the gateway entry are not carried over
+  // (fetch refuses credentials; the mirror's own query, if any, is kept below).
+  const base = gw.pathname.endsWith('/') ? gw.pathname.slice(0, -1) : gw.pathname
+  const nsPath = `${base}/${nsSegments}`
+  const u = new URL(gw.origin)
+  const cut = subpath.search(/[?#]/)
+  u.pathname = `${nsPath}${cut === -1 ? subpath : subpath.slice(0, cut)}`
+  if (cut !== -1) {
+    const tail = new URL(subpath.slice(cut), 'https://x.invalid/')
+    u.search = tail.search
+    u.hash = tail.hash
+  }
   // Require an exact match or a `/` boundary — a bare prefix check would let
   // `../<cid>admin` pass (`/ipfs/bafyadmin` startsWith `/ipfs/bafy`).
   if (u.pathname !== nsPath && !u.pathname.startsWith(`${nsPath}/`)) {
     throw new UnsupportedUriError(uri, 'subpath escapes the content-address namespace')
   }
-  return u
+  return { url: u, base }
+}
+
+/**
+ * Expand a gateway list into {@link GatewayCandidate}s, one per entry. A gateway the
+ * builder refuses costs only itself: it becomes an `error` candidate naming the
+ * option and position (`ipfsGateways[1]`), so the other gateways are still tried.
+ */
+function gatewayCandidates(
+  option: 'ipfsGateways' | 'arweaveGateways' | 'swarmGateways',
+  gateways: readonly unknown[],
+  build: (gateway: string) => { url: URL; base: string },
+): GatewayCandidate[] {
+  return gateways.map((gateway, i): GatewayCandidate => {
+    try {
+      if (typeof gateway !== 'string') throw new GatewayRefused('not a URL string')
+      const { url } = build(gateway)
+      return { url, label: summarizeUri(url.href) }
+    } catch (err) {
+      if (!(err instanceof GatewayRefused)) throw err
+      return { label: `${option}[${i}]`, error: `${option}[${i}] skipped: ${err.message}` }
+    }
+  })
+}
+
+/** `httpUrls` from `candidates`: the URLs, or a throw at the first skipped gateway. */
+function urlsOf(candidates: GatewayCandidate[]): URL[] {
+  return candidates.map((candidate) => {
+    if (candidate.url === undefined) throw new TypeError(candidate.error)
+    return candidate.url
+  })
 }
 
 /**
@@ -429,6 +510,7 @@ export function resolveTransport(
         scheme: TRANSPORT.https,
         uri,
         httpUrls: () => [new URL(parsed.href)],
+        candidates: () => [{ url: new URL(parsed.href), label: summarizeUri(parsed.href) }],
       }
     }
 
@@ -449,21 +531,27 @@ export function resolveTransport(
           'expected bzz://<64 lowercase hex Swarm reference>[/<member path>] (ENS names and feeds are not resolved)',
         )
       }
+      // `/bzz/<ref>/` serves a manifest's index document; `/bzz/<ref>/<path>` a
+      // member. buildGatewayUrl keeps the result inside `/bzz/<ref>` even after URL
+      // normalization. fetchVerified validates the gateways up front; a direct
+      // caller's bad entry still costs only that gateway.
+      const candidates = (opts?: ResolveOptions) =>
+        gatewayCandidates('swarmGateways', opts?.swarmGateways ?? [], (gateway) => {
+          let parsed: URL
+          try {
+            parsed = parseSwarmGateway(gateway)
+          } catch (err) {
+            throw new GatewayRefused(
+              (err as Error).message.replace(/^swarmGateways: (an entry )?/, ''),
+            )
+          }
+          return buildGatewayUrl(parsed.href, `bzz/${locator.ref}`, `/${locator.path}`, uri)
+        })
       return {
         scheme: TRANSPORT.bzz,
         uri,
-        // `/bzz/<ref>/` serves a manifest's index document; `/bzz/<ref>/<path>` a
-        // member. buildGatewayUrl keeps the result inside `/bzz/<ref>` even after
-        // URL normalization. Gateways are validated up front by fetchVerified.
-        httpUrls: (opts) =>
-          (opts?.swarmGateways ?? []).map((gateway) =>
-            buildGatewayUrl(
-              parseSwarmGateway(gateway).href,
-              `bzz/${locator.ref}`,
-              `/${locator.path}`,
-              uri,
-            ),
-          ),
+        httpUrls: (opts) => urlsOf(candidates(opts)),
+        candidates,
       }
     }
 
@@ -484,23 +572,27 @@ export function resolveTransport(
         scheme: TRANSPORT.magnet,
         uri,
         httpUrls: () => [],
+        candidates: () => [],
       }
 
-    case 'web3':
+    case 'web3': {
       // Recognized. Resolution needs a chain client (read the SSTORE2 chunks via the
       // EFSBytesStore manager), so it is handled in fetch.ts by an injected
       // `web3Reader` — NOT via HTTP URLs. `httpUrls()` stays the NotImplemented seam
       // for the no-reader path (recorded as a failed attempt so a later mirror wins).
+      const notImplemented = (): never => {
+        throw new TransportNotImplementedError(
+          TRANSPORT.web3,
+          'web3:// resolves via a chain client (mirror/web3.ts), not HTTP — wire a web3Reader',
+        )
+      }
       return {
         scheme: TRANSPORT.web3,
         uri,
-        httpUrls: () => {
-          throw new TransportNotImplementedError(
-            TRANSPORT.web3,
-            'web3:// resolves via a chain client (mirror/web3.ts), not HTTP — wire a web3Reader',
-          )
-        },
+        httpUrls: notImplemented,
+        candidates: notImplemented,
       }
+    }
 
     default:
       throw new UnsupportedUriError(
@@ -830,23 +922,23 @@ function resolveIpfs(uri: string): ResolvedTransport {
   if (!/^[A-Za-z0-9]+$/.test(cid)) {
     throw new UnsupportedUriError(uri, 'invalid CID')
   }
+  const candidates = (opts?: ResolveOptions) =>
+    gatewayCandidates('ipfsGateways', opts?.ipfsGateways ?? DEFAULT_IPFS_GATEWAYS, (g) => {
+      const built = buildGatewayUrl(g, `ipfs/${cid}`, subpath, uri)
+      // IPIP-402: ask for the verifiable raw block — but ONLY when the block
+      // is the content itself. A subpath is a UnixFS directory walk whose
+      // result is a file, never the root block, so it never qualifies
+      // (r3742636236). We re-hash whatever comes back regardless.
+      if (subpath === '' && isRawBlockCid(cid) && !built.url.searchParams.has('format')) {
+        built.url.searchParams.set('format', 'raw')
+      }
+      return built
+    })
   return {
     scheme: TRANSPORT.ipfs,
     uri,
-    httpUrls: (opts) => {
-      const gateways = opts?.ipfsGateways ?? DEFAULT_IPFS_GATEWAYS
-      return gateways.map((g) => {
-        const u = buildGatewayUrl(g, `ipfs/${cid}`, subpath, uri)
-        // IPIP-402: ask for the verifiable raw block — but ONLY when the block
-        // is the content itself. A subpath is a UnixFS directory walk whose
-        // result is a file, never the root block, so it never qualifies
-        // (r3742636236). We re-hash whatever comes back regardless.
-        if (subpath === '' && isRawBlockCid(cid) && !u.searchParams.has('format')) {
-          u.searchParams.set('format', 'raw')
-        }
-        return u
-      })
-    },
+    httpUrls: (opts) => urlsOf(candidates(opts)),
+    candidates,
   }
 }
 
@@ -880,13 +972,15 @@ function resolveArweave(uri: string): ResolvedTransport {
       'non-canonical Arweave transaction id (the final character carries non-zero padding bits)',
     )
   }
+  const candidates = (opts?: ResolveOptions) =>
+    gatewayCandidates('arweaveGateways', opts?.arweaveGateways ?? DEFAULT_ARWEAVE_GATEWAYS, (g) =>
+      buildGatewayUrl(g, txid, subpath, uri),
+    )
   return {
     scheme: TRANSPORT.arweave,
     uri,
-    httpUrls: (opts) => {
-      const gateways = opts?.arweaveGateways ?? DEFAULT_ARWEAVE_GATEWAYS
-      return gateways.map((g) => buildGatewayUrl(g, txid, subpath, uri))
-    },
+    httpUrls: (opts) => urlsOf(candidates(opts)),
+    candidates,
   }
 }
 
@@ -965,6 +1059,7 @@ function resolveData(uri: string, maxBytes?: number): ResolvedTransport {
     scheme: TRANSPORT.data,
     uri,
     httpUrls: () => [],
+    candidates: () => [],
     ...(contentType !== undefined ? { inline: { contentType, bytes } } : { inline: { bytes } }),
   }
 }
