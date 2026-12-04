@@ -6,7 +6,7 @@
  */
 
 import type { Address } from 'viem'
-import { EfsError, classifyError } from '../errors.js'
+import { EfsError, LensRequired, classifyError } from '../errors.js'
 import { type Lens, type LensContext, lens, resolveLens } from './resolve.js'
 
 export type GraphLensInput = Lens | Address | readonly Address[]
@@ -23,9 +23,7 @@ export async function graphLensAttesters(
   if (input === undefined) {
     const me = attester()
     if (me === undefined) {
-      throw new EfsError(`${verb}: no lens supplied and no connected attester.`, {
-        code: 'LensRequired',
-      })
+      throw new LensRequired(`${verb}: no lens supplied and no connected attester.`)
     }
     return [me]
   }
@@ -44,7 +42,7 @@ export async function graphLensAttesters(
   // attester, not an empty result: answering [] would report a false absence. Same
   // rule as fs.* (resolveAttesters).
   if (attesters.length === 0) {
-    throw new EfsError(`${verb}: the lens resolves to no attester.`, { code: 'LensRequired' })
+    throw new LensRequired(`${verb}: the lens resolves to no attester.`)
   }
   return attesters
 }

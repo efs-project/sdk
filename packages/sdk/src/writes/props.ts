@@ -119,7 +119,7 @@ export function makePropsNs(deps: PropsNsDeps): PropsNs {
   const lensAttester = (
     lens: Lens | Address | undefined,
     verb: string,
-    client: unknown,
+    client: ReadPublicClient,
   ): Promise<Address> =>
     singleLensAttester(verb, lens, deps.attester, { publicClient: client as never })
 

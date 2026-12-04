@@ -22,7 +22,7 @@ import type { EfsDeployment, EfsSchemaUIDs } from '../src/chain/deployments.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
-import { EfsError } from '../src/errors.js'
+import { EfsError, LensRequired } from '../src/errors.js'
 import { identity, lens } from '../src/lenses/resolve.js'
 import type { EdgeSubmitContext } from '../src/writes/edge-submit.js'
 import { EDGE_REF, buildMirrorPlan, validateMirrorUri } from '../src/writes/edge.js'
@@ -923,9 +923,9 @@ describe('makeMirrorsNs', () => {
 
   it('list is LensRequired for an empty lens, not an empty result', async () => {
     const scans: Address[] = []
-    await expect(mirrorsReading(scans).list(DATA, { lens: [] })).rejects.toMatchObject({
-      code: 'LensRequired',
-    })
+    await expect(mirrorsReading(scans).list(DATA, { lens: [] })).rejects.toBeInstanceOf(
+      LensRequired,
+    )
     expect(scans).toEqual([])
   })
 
@@ -937,6 +937,8 @@ describe('makeMirrorsNs', () => {
       attester: () => undefined,
       revoke: async () => uid(0),
     })
-    await expect(mirrors.list(DATA)).rejects.toMatchObject({ code: 'LensRequired' })
+    const err = await mirrors.list(DATA).catch((e: unknown) => e)
+    // The exported class, as fs.* throw it, so `instanceof LensRequired` catches both.
+    expect(err).toBeInstanceOf(LensRequired)
   })
 })
