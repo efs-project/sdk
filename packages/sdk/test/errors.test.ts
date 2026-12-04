@@ -3,6 +3,8 @@ import {
   ProviderRpcError,
   UserRejectedRequestError,
   RpcError as ViemRpcError,
+  encodeErrorResult,
+  stringToHex,
   toFunctionSelector,
 } from 'viem'
 import { sepolia } from 'viem/chains'
@@ -117,6 +119,107 @@ describe('classifyError (ADR-0007 classifier)', () => {
     expect(out.cause).toBe(revert)
   })
 
+  it('a named custom error keeps its arguments in the headline; only declared address/bytes32 hex prints', () => {
+    const uid = `0x${'ab'.repeat(32)}`
+    const ADDR = `0x${'12'.repeat(20)}`
+    const asText = `0x${'68'.repeat(32)}` // 32 bytes of encoded text, declared `bytes`
+    const revert = new ContractFunctionRevertedError({
+      abi: [{ type: 'error', name: 'SomeCustomError', inputs: [] }],
+      functionName: 'attest',
+      data: '0x',
+    })
+    const types = ['bytes32', 'uint256', 'bool', 'string', 'uint256[]', 'bytes', 'address', 'bytes']
+    Object.defineProperty(revert, 'data', {
+      value: {
+        errorName: 'NotAnchorUID',
+        abiItem: { type: 'error', name: 'NotAnchorUID', inputs: types.map((type) => ({ type })) },
+        args: [uid, 7n, true, 'https://user:secret@example.org/x', [1n], '0x6869', ADDR, asText],
+      },
+      configurable: true,
+    })
+    const out = classifyError(revert)
+    expect(out).toBeInstanceOf(ContractReverted)
+    expect(out.shortMessage).toBe(
+      `Contract reverted with NotAnchorUID(${uid}, 7, true, <string, 33 chars>, …, <bytes, 2>, ${ADDR}, <bytes, 32>).`,
+    )
+    expect(out.shortMessage).not.toContain('secret')
+  })
+
+  it('a real viem decode carries the ABI types the headline keys on', () => {
+    const abi = [
+      {
+        type: 'error',
+        name: 'BadMirror',
+        inputs: [
+          { type: 'bytes32', name: 'uid' },
+          { type: 'bytes', name: 'uri' },
+        ],
+      },
+    ] as const
+    const uid = `0x${'cd'.repeat(32)}` as const
+    const revert = new ContractFunctionRevertedError({
+      abi,
+      functionName: 'attest',
+      data: encodeErrorResult({
+        abi,
+        errorName: 'BadMirror',
+        args: [uid, stringToHex('ipfs://k')],
+      }),
+    })
+    expect(classifyError(revert).shortMessage).toBe(
+      `Contract reverted with BadMirror(${uid}, <bytes, 8>).`,
+    )
+  })
+
+  it('with no ABI item, no hex argument prints (fail closed to a length)', () => {
+    const revert = new ContractFunctionRevertedError({
+      abi: [{ type: 'error', name: 'SomeCustomError', inputs: [] }],
+      functionName: 'attest',
+      data: '0x',
+    })
+    Object.defineProperty(revert, 'data', {
+      value: { errorName: 'Odd', args: [`0x${'ab'.repeat(32)}`, 3n] },
+      configurable: true,
+    })
+    expect(classifyError(revert).shortMessage).toBe('Contract reverted with Odd(<bytes, 32>, 3).')
+  })
+
+  it('a no-argument custom error headline is unchanged', () => {
+    const revert = new ContractFunctionRevertedError({
+      abi: [{ type: 'error', name: 'SomeCustomError', inputs: [] }],
+      functionName: 'attest',
+      data: '0x',
+    })
+    Object.defineProperty(revert, 'data', {
+      value: { errorName: 'AlreadyRevoked', args: [] },
+      configurable: true,
+    })
+    expect(classifyError(revert).shortMessage).toBe('Contract reverted with AlreadyRevoked.')
+  })
+
+  it('an InvalidSchema revert is a definite send refusal; a reason-text match is not echoed', () => {
+    const revert = new ContractFunctionRevertedError({
+      abi: easAbi,
+      functionName: 'attest',
+      data: toFunctionSelector('InvalidSchema()'),
+    })
+    expect(isDefiniteSendRefusal(revert)).toBe(true)
+    expect(classifyError(revert).shortMessage).toContain('(revert: InvalidSchema)')
+    const byReason = new ContractFunctionRevertedError({
+      abi: [{ type: 'error', name: 'SomeCustomError', inputs: [] }],
+      functionName: 'attest',
+      data: '0x',
+    })
+    Object.defineProperty(byReason, 'reason', {
+      value: 'Invalid schema for this resolver',
+      configurable: true,
+    })
+    const out = classifyError(byReason)
+    expect(out).toBeInstanceOf(SchemaMismatchError)
+    expect(out.shortMessage).toContain('(revert: a reason naming an invalid schema)')
+    expect(out.shortMessage).not.toContain('this resolver')
+  })
+
   it('wraps an unrecognized plain Error in a generic EfsError, preserving cause', () => {
     const plain = new Error('something odd happened')
     const out = classifyError(plain)
@@ -219,6 +322,28 @@ describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-sen
         expect(out).toBeInstanceOf(EasSendUnknown)
         expect(sends).toBe(1)
       })
+    })
+  }
+
+  // An "invalid schema" phrase inside a -32603 wrapper is node/wallet TEXT, not a decoded
+  // InvalidSchema revert: it must not become SchemaMismatch (a definite refusal) while the
+  // tx may sit in the mempool. Guards the revert-evidence gate fromRevert relies on.
+  for (const shape of [
+    { code: -32603, message: 'invalid schema', data: { code: -32000, message: 'already known' } },
+    {
+      code: -32603,
+      message: 'Internal JSON-RPC error.',
+      data: { code: -32000, message: 'invalid schema' },
+    },
+    { code: -32603, message: 'Internal JSON-RPC error.', data: 'already known: invalid schema' },
+  ] as WalletSendError[]) {
+    it(`-32603 carrying "invalid schema" text stays not-definite (${JSON.stringify(shape.data)})`, async () => {
+      const err = await viemSendError(shape)
+      expect(classifyError(err).code).not.toBe('SchemaMismatch')
+      expect(isDefiniteSendRefusal(err)).toBe(false)
+      const { out, sends } = await easAttestError(shape)
+      expect(out).toBeInstanceOf(EasSendUnknown)
+      expect(sends).toBe(1)
     })
   }
 

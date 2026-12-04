@@ -122,7 +122,7 @@ import {
   toCapabilities,
 } from './writes/detect.js'
 import type { EdgeSubmitContext } from './writes/edge-submit.js'
-import { type FileWriteContext, writeFileTier1 } from './writes/file.js'
+import { type FileWriteContext, assertContentBytes, writeFileTier1 } from './writes/file.js'
 import { type ListsWriteNs, makeListsWriteNs } from './writes/lists.js'
 import { type MirrorsNs, makeMirrorsNs } from './writes/mirrors.js'
 import { setOverview as setOverviewWrite } from './writes/overview.js'
@@ -1099,6 +1099,9 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
       // (never a directory scan) and classified into a discriminated OverviewResult.
       overview: async (path, opts) => overviewRead(await readContext(), path, opts),
       write: async (path, content, opts) => {
+        // A typed refusal before the wallet and chain checks: a wrong content type is a
+        // caller error whatever the wallet state.
+        assertContentBytes(content)
         requireWallet()
         // requireWallet() guarantees `walletClient` is defined here.
         const wallet = walletClient as WalletClient
@@ -1144,6 +1147,7 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
         } as unknown as FileWriteContext
         return writeFileTier1(path, content, ctx, opts)
       },
+      // When implemented, start with `assertContentBytes(content, 'EFS preview')` as write does.
       preview: async (_path, _content) => {
         throw new NotImplemented('efs.fs.preview()', {
           alternative:
