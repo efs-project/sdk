@@ -189,6 +189,35 @@ function toDataRef(dataUID: DataUID, chainId: number, resolvedBy: Address): Data
 }
 
 /**
+ * The winning placement at a file ANCHOR under the lens — step 2 of path
+ * resolution, shared by {@link resolvePlacement} (`locate`/`read`/`info`) and
+ * `fs.list` (which resolves each file entry's DATA the same way, so a listed
+ * `dataUID` is exactly what `locate(dir + '/' + name)` returns for a literal walk).
+ *
+ * `EFSFileView.getFilesAtPath(fileAnchorUID, attesters, DATA_SCHEMA_UID, …)` reads
+ * the active placement PIN's DATA per attester first-wins; one page of size = lens
+ * length is enough (at most one item per attester, the first live item IS the
+ * winner). Returns the winning `FileSystemItem` (`.uid` = DATA, `.attester` = the
+ * placement attester that won), or `undefined` when no lens attester placed DATA
+ * at the anchor. One `readContract` — callers issuing several concurrently
+ * (`Promise.all`) fold into one aggregate call on a multicall-batching client.
+ */
+export async function readWinningPlacement(
+  ctx: ReadContext,
+  fileAnchorUID: Hex,
+  attesters: readonly Address[],
+): Promise<FileSystemItem | undefined> {
+  const { contracts, schemas } = ctx.deployment
+  const page = await read<{ items: readonly FileSystemItem[]; nextCursor: Hex }>(ctx.publicClient, {
+    address: contracts.fileView,
+    abi: fileViewAbi,
+    functionName: 'getFilesAtPath',
+    args: [fileAnchorUID, attesters, schemas.data, '0x', BigInt(attesters.length)],
+  })
+  return page.items.find((it) => it.hasData && it.uid !== ZERO_UID)
+}
+
+/**
  * Resolve a path to the active DATA placement under the lens, or `null` when the
  * file's anchor does not exist or no attester in the lens placed data there.
  *
@@ -247,17 +276,8 @@ export async function resolvePlacement(
   }
   if (fileAnchorUID === ZERO_UID) return null
 
-  // 2. Winning placement under the lens. One page of size = lens length is enough:
-  //    getFilesAtPath yields at most one item per attester and first-wins ordering
-  //    means the first item IS the winner.
-  const page = await read<{ items: readonly FileSystemItem[]; nextCursor: Hex }>(ctx.publicClient, {
-    address: contracts.fileView,
-    abi: fileViewAbi,
-    functionName: 'getFilesAtPath',
-    args: [fileAnchorUID, attesters, schemas.data, '0x', BigInt(attesters.length)],
-  })
-
-  const winner = page.items.find((it) => it.hasData && it.uid !== ZERO_UID)
+  // 2. Winning placement under the lens (shared with `fs.list`'s file entries).
+  const winner = await readWinningPlacement(ctx, fileAnchorUID, attesters)
   if (!winner) return null
 
   // The active placement PIN's attestation UID — provenance for `sourceUIDs.placement`

@@ -10,7 +10,8 @@
  *   - `getActivePinSlot`                      → placement PIN UID (provenance)
  *   - `resolveAnchor` + `getActivePinTarget` + `getAttestation` → reserved PROPERTY
  *   - `getDataMirrors`                        → lens-scoped per-DATA active mirrors
- *   - `getDirectoryPageByAddressList`         → directory page
+ *   - `getDirectoryPageByAddressList`         → directory page (items carry ANCHOR uids,
+ *                                               as EFSFileView._buildFileSystemItems does)
  *
  * What is asserted (sdk-read-surface verbs + semantics):
  *   - locate returns a DataRef whose `resolvedBy` is the winning lens attester, null when absent;
@@ -19,7 +20,8 @@
  *   - read(ref) works from a bare ref; read's `.text()`/`.json()` are pure;
  *   - readText/readBytes/readJson are fail-closed (throw on mismatch) unless verify:false;
  *   - exists is a boolean;
- *   - list pages (.byPage) + iterates + .toArray with the opaque cursor;
+ *   - list pages (.byPage) + iterates + .toArray with the opaque cursor; a file entry
+ *     carries its ANCHOR plus the lens-winning DATA (what locate returns);
  *   - attestationsFor batch-hydrates source UIDs;
  *   - no-lens/no-wallet reads fall back to the deployment SystemAccount (SYSTEM_LENS);
  *     LensRequired only when even the SystemAccount is unavailable.
@@ -39,13 +41,14 @@ import {
   MissingContentHash,
   StaleTrust,
 } from '../src/errors.js'
+import { lens } from '../src/lenses/resolve.js'
 import { attestationsFor } from '../src/reads/attestations.js'
 import type { ReadContext } from '../src/reads/context.js'
 import { InvalidDirectoryQuery } from '../src/reads/directory.js'
 import { assertTrust, read, readBytes, readJson, readText } from '../src/reads/fetch.js'
 import { exists, info, locate } from '../src/reads/file.js'
 import { list } from '../src/reads/list.js'
-import type { DataRef, DataUID } from '../src/types.js'
+import type { DataRef, DataUID, DirEntry } from '../src/types.js'
 
 // ── Fixtures ────────────────────────────────────────────────────────────────────
 
@@ -161,6 +164,10 @@ function makeCtx(opts: {
   account?: Address
   edges?: Record<string, Hex> // `${parent}|${name}` -> child anchor (resolvePath)
   files?: readonly Item[] // getFilesAtPath result for FILE_ANCHOR
+  // Per-anchor getFilesAtPath results (overrides `files` for the keyed anchor). The
+  // directory views return each file's ANCHOR uid (EFSFileView._buildFileSystemItems),
+  // so a listing resolves every file entry's DATA through this per-anchor read.
+  filesByAnchor?: Record<string, readonly Item[]>
   placementPins?: Record<string, Hex> // `${anchor}|${attester}` -> placement pin UID (getActivePinSlot)
   // `${anchor}|${attester}` -> getActivePinSlot targetID OVERRIDE. Default is the
   // CONSISTENT world (the attester's winning DATA — what a real EdgeResolver
@@ -189,6 +196,7 @@ function makeCtx(opts: {
   const {
     edges = {},
     files = [],
+    filesByAnchor = {},
     placementPins = {},
     slotTargets = {},
     keyAnchors = {},
@@ -223,8 +231,10 @@ function makeCtx(opts: {
           const [parent, name] = args.args as [Hex, string]
           return edges[`${parent}|${name}`] ?? ZERO
         }
-        case 'getFilesAtPath':
-          return { items: files, nextCursor: '0x' as Hex }
+        case 'getFilesAtPath': {
+          const [anchor] = args.args as [Hex]
+          return { items: filesByAnchor[anchor] ?? files, nextCursor: '0x' as Hex }
+        }
         case 'getActivePinSlot': {
           const [anchor, attester] = args.args as [Hex, Address]
           const slotKey = `${anchor}|${attester.toLowerCase()}`
@@ -1259,21 +1269,135 @@ describe('attestation hydration excludes revoked (review r3740549057)', () => {
 // ── list (pagination + iteration) ───────────────────────────────────────────────
 
 describe('list', () => {
+  // The directory views return the CHILD ANCHOR as every item's `uid` — for files AND
+  // folders (EFSFileView._buildFileSystemItems) — never the file's DATA.
+  const A_ANCHOR = uid(0x201) // /docs/a.md file anchor
+  const A_DATA = uid(0x301) as DataUID // the DATA placed at /docs/a.md under LENS
   const dirEntries: readonly Item[] = [
-    fileItem({ uid: uid(0x201), name: 'a.md', isFolder: false, hasData: true }),
+    fileItem({ uid: A_ANCHOR, name: 'a.md', isFolder: false, hasData: true }),
     fileItem({ uid: uid(0x202), name: 'sub', isFolder: true, hasData: false }),
   ]
+  /** getFilesAtPath per file anchor — the lens-winning DATA at a.md. */
+  const A_PLACED = { [A_ANCHOR]: [fileItem({ uid: A_DATA, parentUID: A_ANCHOR })] }
 
   it('returns a page of DirEntry with kind file|dir and the anchoring UID (.byPage)', async () => {
     const ctx = makeCtx({
       edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
       dirPage: { items: dirEntries, nextCursor: 0n },
+      filesByAnchor: A_PLACED,
     })
     const p = await list(() => ctx, '/docs', { lens: LENS }).byPage()
     expect(p.items).toHaveLength(2)
-    expect(p.items[0]).toEqual({ name: 'a.md', kind: 'file', dataUID: uid(0x201) })
+    // A file entry carries BOTH its anchor and the lens-winning DATA.
+    expect(p.items[0]).toEqual({ name: 'a.md', kind: 'file', anchorUID: A_ANCHOR, dataUID: A_DATA })
     expect(p.items[1]).toEqual({ name: 'sub', kind: 'dir', anchorUID: uid(0x202) })
     expect(p.cursor).toBeUndefined() // nextCursor 0 → end
+  })
+
+  it('a file entry dataUID is the DATA locate() returns — never the file ANCHOR', async () => {
+    // Regression: the listing used to label the item's `uid` (the file ANCHOR) as
+    // `dataUID`. Unit mocks hid it by serving DATA uids from the directory view.
+    const ctx = makeCtx({
+      edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
+      keyAnchors: { [`${DOCS_ANCHOR}|a.md`]: A_ANCHOR }, // the DATA-bucket file anchor
+      dirPage: { items: dirEntries, nextCursor: 0n },
+      filesByAnchor: A_PLACED,
+    })
+    const [entry] = await list(() => ctx, '/docs', { lens: LENS }).toArray({ limit: 1 })
+    const located = await locate(ctx, '/docs/a.md', { lens: LENS })
+    expect(located?.data.uid).toBe(A_DATA)
+    expect(entry?.dataUID).toBe(located?.data.uid)
+    expect(entry?.anchorUID).toBe(A_ANCHOR)
+    expect(entry?.dataUID).not.toBe(entry?.anchorUID)
+  })
+
+  it('resolves each file under the SAME lens the listing used, DATA bucket, one read per file', async () => {
+    const calls: { fn: string; args: readonly unknown[] }[] = []
+    const twoLens = lens([LENS, OTHER])
+    const ctx = makeCtx({
+      edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
+      dirPage: { items: dirEntries, nextCursor: 0n },
+      filesByAnchor: A_PLACED,
+      calls,
+    })
+    await list(() => ctx, '/docs', { lens: twoLens }).byPage()
+    const dir = calls.find((c) => c.fn === 'getDirectoryPageByAddressList')
+    const perFile = calls.filter((c) => c.fn === 'getFilesAtPath')
+    // Folders need no resolution; the one file gets exactly one read.
+    expect(perFile).toHaveLength(1)
+    const [anchor, attesters, schema] = perFile[0]?.args as [Hex, readonly Address[], Hex]
+    expect(anchor).toBe(A_ANCHOR)
+    expect(attesters).toEqual([LENS, OTHER])
+    expect(attesters).toEqual(dir?.args[1]) // the listing's own lens, in order
+    expect(schema).toBe(SCHEMAS.data)
+  })
+
+  it('issues the per-file resolutions CONCURRENTLY (one multicall-foldable tick per page)', async () => {
+    const anchors = [uid(0x2a1), uid(0x2a2), uid(0x2a3)]
+    const ctx = makeCtx({
+      edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
+      dirPage: {
+        items: anchors.map((a, i) => fileItem({ uid: a, name: `f${i}`, isFolder: false })),
+        nextCursor: 0n,
+      },
+      filesByAnchor: Object.fromEntries(
+        anchors.map((a, i) => [a, [fileItem({ uid: uid(0x3a1 + i), parentUID: a })]]),
+      ),
+    })
+    const inner = ctx.publicClient.readContract.bind(ctx.publicClient)
+    let inFlight = 0
+    let maxInFlight = 0
+    ctx.publicClient.readContract = async (args) => {
+      if (args.functionName !== 'getFilesAtPath') return inner(args)
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise((r) => setTimeout(r, 0))
+      inFlight -= 1
+      return inner(args)
+    }
+    const p = await list(() => ctx, '/docs', { lens: LENS }).byPage()
+    expect(maxInFlight).toBe(3) // all three in flight at once — not serialized
+    expect(p.items.map((e) => e.dataUID)).toEqual([uid(0x3a1), uid(0x3a2), uid(0x3a3)])
+  })
+
+  it('omits dataUID when nothing is placed at the file anchor under the lens', async () => {
+    const ctx = makeCtx({
+      edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
+      dirPage: { items: dirEntries, nextCursor: 0n },
+      // getFilesAtPath: no live placement by any lens attester at a.md.
+      filesByAnchor: { [A_ANCHOR]: [fileItem({ uid: ZERO, hasData: false })] },
+    })
+    const [entry] = await list(() => ctx, '/docs', { lens: LENS }).toArray({ limit: 1 })
+    expect(entry).toEqual({ name: 'a.md', kind: 'file', anchorUID: A_ANCHOR })
+    expect('dataUID' in (entry ?? {})).toBe(false)
+  })
+
+  it('a per-file resolution failure fails the page — never a silent missing dataUID', async () => {
+    const ctx = makeCtx({
+      edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
+      dirPage: { items: dirEntries, nextCursor: 0n },
+    })
+    const inner = ctx.publicClient.readContract.bind(ctx.publicClient)
+    ctx.publicClient.readContract = async (args) => {
+      if (args.functionName === 'getFilesAtPath') throw new Error('rpc down')
+      return inner(args)
+    }
+    await expect(list(() => ctx, '/docs', { lens: LENS }).byPage()).rejects.toThrow()
+  })
+
+  it('attestationsFor(file DirEntry) hydrates `data` as the DATA and `anchor` as the ANCHOR', async () => {
+    const ctx = makeCtx({
+      edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
+      dirPage: { items: dirEntries, nextCursor: 0n },
+      filesByAnchor: A_PLACED,
+      nodes: { [A_ANCHOR]: SCHEMAS.anchor, [A_DATA]: SCHEMAS.data },
+    })
+    const [entry] = await list(() => ctx, '/docs', { lens: LENS }).toArray({ limit: 1 })
+    const [h] = await attestationsFor(ctx, [entry as DirEntry])
+    expect(h?.attestations.data?.uid).toBe(A_DATA)
+    expect(h?.attestations.data?.schema).toBe(SCHEMAS.data)
+    expect(h?.attestations.anchor?.uid).toBe(A_ANCHOR)
+    expect(h?.attestations.anchor?.schema).toBe(SCHEMAS.anchor)
   })
 
   it('exposes a resumable opaque cursor when more remain', async () => {
@@ -1461,6 +1585,26 @@ describe('list({ excludes }) — on-chain tag-exclusion filter (ADR-0011)', () =
     expect(calls.filter((c) => c.fn === 'resolvePath').some((c) => c.args[1] === 'nsfw')).toBe(
       false,
     )
+  })
+
+  it('resolves file entries to the lens-winning DATA on the filtered path too', async () => {
+    // getDirectoryPageFiltered builds its items through the same
+    // _buildFileSystemItems — `uid` is the file ANCHOR there as well.
+    const B_ANCHOR = uid(0xb1)
+    const B_DATA = uid(0xb2d) as DataUID
+    const calls: { fn: string; args: readonly unknown[] }[] = []
+    const ctx = makeCtx({
+      edges: FILTER_EDGES,
+      filteredPages: [{ items: [visibleB({ uid: B_ANCHOR })], nextCursor: '0x' as Hex }],
+      filesByAnchor: { [B_ANCHOR]: [fileItem({ uid: B_DATA, parentUID: B_ANCHOR })] },
+      calls,
+    })
+    const [entry] = await list(() => ctx, '/docs', { lens: LENS, excludes: ['nsfw'] }).toArray({
+      limit: 1,
+    })
+    expect(entry).toEqual({ name: 'b.md', kind: 'file', anchorUID: B_ANCHOR, dataUID: B_DATA })
+    const perFile = calls.find((c) => c.fn === 'getFilesAtPath')
+    expect(perFile?.args[1]).toEqual([LENS]) // same lens as the filtered listing
   })
 
   it('drops excluded entries: the filtered view omits them (the non-excluded stay)', async () => {

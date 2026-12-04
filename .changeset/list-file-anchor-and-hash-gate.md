@@ -1,0 +1,5 @@
+---
+"@efs/sdk": minor
+---
+
+`fs.list` file entries no longer mislabel the file's ANCHOR as its DATA. Both EFSFileView directory views (`getDirectoryPageByAddressList`, `getDirectoryPageFiltered`) return the child ANCHOR as every item's `uid`, for files as well as folders, and the SDK was passing that through as `DirEntry.dataUID` — so `fs.read`/`fetch`/`attestationsFor` on a listed file's "DATA" hit an anchor. Every `DirEntry` now carries `anchorUID` (always present: the folder's or the file's own anchor — **new on file entries**, and the field is now required on the type), and a file entry's `dataUID` is the DATA that wins at that anchor under the same lens the listing used, resolved exactly as `fs.locate` resolves a literal path (`getFilesAtPath`). The per-file reads of a page are issued concurrently, so a multicall-batching client folds them into one aggregate call per page. When nothing is placed at the file anchor under the lens, `dataUID` is absent. `attestationsFor` on a file entry now hydrates `data` as the DATA and `anchor` as the anchor. The filtered (`excludes`) listing is fixed the same way.

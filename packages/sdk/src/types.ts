@@ -18,8 +18,9 @@ export type DataUID = Hex & { readonly __kind: 'DataUID' }
  * Branded apart because the two are NOT interchangeable: an anchor UID resolves a
  * folder (children, sub-anchors); a DATA UID resolves bytes — passing one where the
  * other is expected is the wrong-UID-kind integration bug the brands exist to catch.
- * A {@link DirEntry} carries a `DataUID` on its file variant and an `AnchorUID` on its
- * dir variant. Both are `Hex` at runtime (zero cost); the distinction is type-only. */
+ * A {@link DirEntry} always carries its own `AnchorUID` (folder or file anchor) and,
+ * on its file variant, the winning `DataUID` when one is placed under the lens. Both
+ * are `Hex` at runtime (zero cost); the distinction is type-only. */
 export type AnchorUID = Hex & { readonly __kind: 'AnchorUID' }
 
 /** Static reference — these exact bytes / this version. Carries the chain it lives
@@ -294,11 +295,19 @@ export type DirEntry = {
   name: string
   /** Whether this entry is a file or a subdirectory. */
   kind: 'file' | 'dir'
-  /** The static ref to the file's bytes (present for `kind: 'file'`). */
+  /** The entry's own ANCHOR UID — ALWAYS present. For `kind: 'dir'` it is the
+   * folder's path node; for `kind: 'file'` it is the FILE's anchor (the stable slot
+   * its placements hang under — what the directory views return as an item's
+   * `uid`). Branded {@link AnchorUID}: never a DATA, so never pass it where a
+   * {@link DataUID} is expected. */
+  anchorUID: AnchorUID
+  /** `kind: 'file'` only — the DATA that WINS at this file's anchor under the SAME
+   * lens the listing used (first-attester-wins over the active placement PINs —
+   * exactly what `fs.locate(dir + '/' + entry.name, { lens })` returns for a
+   * literal, no-`followRedirects` walk). ABSENT when no lens attester has a live
+   * placement at the anchor (the anchor exists but nothing is placed there under
+   * this lens) — and always absent on `kind: 'dir'`. */
   dataUID?: DataUID
-  /** The anchor UID for a subdirectory (present for `kind: 'dir'`). Branded
-   * {@link AnchorUID} — a folder path node, distinct from a file's `dataUID`. */
-  anchorUID?: AnchorUID
 }
 
 // ── Writes ─────────────────────────────────────────────────────────────────────

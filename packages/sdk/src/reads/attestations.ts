@@ -188,6 +188,8 @@ export async function attestationsFor(
     if (!item) continue
     const bag: Record<string, Hex | undefined> = { ...item.sourceUIDs }
     // `ref.uid` and `dataUID` both name the DATA attestation → key `data`; `anchorUID` → `anchor`.
+    // A file `DirEntry` carries BOTH (its anchor + the lens-winning DATA, when one is
+    // placed), so it hydrates both records; a dir entry carries only `anchor`.
     if (item.ref?.uid !== undefined && bag.data === undefined) bag.data = item.ref.uid
     if (item.dataUID !== undefined && bag.data === undefined) bag.data = item.dataUID
     if (item.anchorUID !== undefined && bag.anchor === undefined) bag.anchor = item.anchorUID
