@@ -381,7 +381,10 @@ export class WriteNotSentError extends EfsError {
 /**
  * Raised when a layer's `eth_sendTransaction` failed WITHOUT a response — the
  * transport dropped (connection loss / timeout) after the request may already
- * have reached the node — so whether the tx was broadcast is UNKNOWN: it may
+ * have reached the node — or with a response that cannot prove nothing was sent
+ * (a node-signed send answered `-32000 "execution reverted"`, which viem may have
+ * retried as `wallet_sendTransaction`; see `classifyError`). Such a revert also
+ * skips the slot-race retry. Either way, whether the tx was broadcast is UNKNOWN: it may
  * still mine, and there is NO hash to reconcile by. Distinct from
  * {@link WriteNotSentError} (a refusal RESPONSE proves nothing was broadcast)
  * and {@link WriteRevertedError} (a hash exists). A blind retry can duplicate

@@ -978,7 +978,9 @@ export function classifyError(err: unknown): EfsError {
           new ContractFunctionRevertedError({ abi: easAbi, data, functionName: 'unknown' }),
           err,
         )
-        // Definite only from a simulation call, or with the EIP-1474 revert code 3.
+        // Definite only from a simulation call, or with the EIP-1474 revert code 3. (Code
+        // 3 from viem's wallet_sendTransaction retry after an 'already known' first send
+        // is the same accepted gap as the DEFINITE_SEND_REFUSALS note on ContractReverted.)
         if (fromSimulation(err) || chainHasCode(err, EXECUTION_REVERTED_CODE)) return decoded
         return sendAnsweredRevert(decoded, err)
       }
