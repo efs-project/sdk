@@ -27,6 +27,7 @@ import {
 } from 'viem'
 import { describe, expect, it } from 'vitest'
 import type { EfsDeployment } from '../src/chain/deployments.js'
+import { type EfsGasPolicy, GAS_POLICIES, resolveGasPolicy } from '../src/chain/gas-policy.js'
 import { hashContent } from '../src/content/hash.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
 import { ParentNotFoundError } from '../src/reads/resolve.js'
@@ -123,6 +124,8 @@ interface SentLayer {
 /** A recorded on-chain storage deploy (SSTORE2 chunk init-code, or chunk manager). */
 interface SentDeploy {
   kind: 'chunk' | 'manager'
+  /** The explicit gas limit, sent only under a gas policy (ADR-0024). */
+  gas?: bigint
   /** The chunk's init code (`data`), present only for `kind: 'chunk'`. */
   data?: Hex
   /** The manager's constructor args (`address[]`), present only for `kind: 'manager'`. */
@@ -144,6 +147,10 @@ function makeCtx(
     edges?: Record<string, Hex>
     transports?: Record<string, Hex>
     onchainAutoLimit?: number
+    /** The chain's write gas policy (ADR-0024), forwarded on the context. */
+    gasPolicy?: EfsGasPolicy
+    /** Gas the mock `estimateContractGas` charges per attestation (default 3M). */
+    gasPerAttestation?: bigint
     /** Anchor UIDs the uploader already has an active visibility TAG on. The mock's
      * `getActiveTagWeight` returns `[true, 1n]` for these, `[false, 0n]` otherwise —
      * the short-circuit input for the ancestor-walk. */
@@ -152,7 +159,12 @@ function makeCtx(
      * overwrite probe (`resolveAnchor`) finds. Absent ⇒ a first write at the path. */
     anchors?: Record<string, Hex>
   } = {},
-): { ctx: FileWriteContext; sent: SentLayer[]; deploys: SentDeploy[] } {
+): {
+  ctx: FileWriteContext
+  sent: SentLayer[]
+  deploys: SentDeploy[]
+  estimates: number[]
+} {
   const edges = opts.edges ?? { [`${ROOT}|docs`]: DOCS_ANCHOR }
   // The /transports subtree root this harness serves: the fixture's own edge
   // when it models one (the on-chain transport-resolution tests), else the
@@ -169,7 +181,19 @@ function makeCtx(
   // resolves to a {contractAddress} receipt (chunk first, manager second).
   const deployContractAddr = new Map<Hex, Address>()
 
+  const estimates: number[] = []
   const publicClient = {
+    // Charged per attestation in the batch; records each batch's size.
+    async estimateContractGas(args: { args: readonly [readonly { data: readonly unknown[] }[]] }) {
+      const n = args.args[0].reduce((sum, r) => sum + r.data.length, 0)
+      estimates.push(n)
+      return BigInt(n) * (opts.gasPerAttestation ?? 3_000_000n)
+    },
+    // A storage deploy's estimate (only asked under a gas policy): ~1,550 gas per
+    // init-code byte + 0.21M, the measured Sepolia shape.
+    async estimateGas(args: { data: Hex }) {
+      return BigInt((args.data.length - 2) / 2) * 1_550n + 210_000n
+    },
     async readContract(args: { functionName: string; args?: readonly unknown[] }) {
       if (args.functionName === 'rootAnchorUID') return ROOT
       if (args.functionName === 'resolvePath') {
@@ -284,15 +308,24 @@ function makeCtx(
       return txHash
     },
     // SSTORE2 chunk deploy (raw init-code; no `to`). Returns the chunk address.
-    async sendTransaction(args: { data: Hex; to?: undefined }) {
-      deploys.push({ kind: 'chunk', data: args.data })
+    async sendTransaction(args: { data: Hex; to?: undefined; gas?: bigint }) {
+      deploys.push({
+        kind: 'chunk',
+        data: args.data,
+        ...(args.gas !== undefined ? { gas: args.gas } : {}),
+      })
       const hash = uid(0xc000 + deploys.length)
       deployContractAddr.set(hash, CHUNK_ADDR)
       return hash
     },
     // Chunk-manager (EFSBytesStore) deploy: (address[] chunks, string contentType_).
-    async deployContract(args: { args: readonly [readonly Address[], string] }) {
-      deploys.push({ kind: 'manager', managerArgs: args.args[0], managerContentType: args.args[1] })
+    async deployContract(args: { args: readonly [readonly Address[], string]; gas?: bigint }) {
+      deploys.push({
+        kind: 'manager',
+        managerArgs: args.args[0],
+        managerContentType: args.args[1],
+        ...(args.gas !== undefined ? { gas: args.gas } : {}),
+      })
       const hash = uid(0xe000 + deploys.length)
       deployContractAddr.set(hash, MANAGER_ADDR)
       return hash
@@ -312,8 +345,9 @@ function makeCtx(
     account: ACCOUNT,
     chain: undefined,
     ...(opts.onchainAutoLimit !== undefined ? { onchainAutoLimit: opts.onchainAutoLimit } : {}),
+    ...(opts.gasPolicy !== undefined ? { gasPolicy: opts.gasPolicy } : {}),
   } as unknown as FileWriteContext
-  return { ctx, sent, deploys }
+  return { ctx, sent, deploys, estimates }
 }
 
 const CONTENT = new Uint8Array([1, 2, 3, 4])
@@ -1224,5 +1258,108 @@ describe('storage survives FIRST-layer preflight failures (review r3740688505)',
     const w = err as { storage?: { web3Uri?: string }; cause?: unknown }
     expect(w.storage?.web3Uri).toMatch(/^web3:\/\/0x/)
     expect(String((w.cause as Error)?.name ?? w.cause)).toMatch(/Abort/i)
+  })
+})
+
+// ── Per-chain gas policy (ADR-0024) on the fs.write path ──────────────────────
+
+describe('writeFileTier1 — per-chain gas policy (ADR-0024)', () => {
+  const SEPOLIA_POLICY = resolveGasPolicy(11155111) as EfsGasPolicy
+
+  it('without a policy: no estimates, one multiAttest per layer, the 16 KiB auto cap', async () => {
+    const { ctx, sent, deploys, estimates } = makeCtx()
+    const receipt = await writeFileTier1('/docs/a.bin', new Uint8Array(16 * 1024), ctx)
+    expect(estimates).toHaveLength(0)
+    expect(sent).toHaveLength(4) // DATA | L2 | PINs | the /docs visibility TAG
+    expect(deploys).toHaveLength(2)
+    expect(receipt.signatureCount).toBe(6)
+  })
+
+  it('without a policy: a forced 20 KiB on-chain write still stores (unchanged on 31337)', async () => {
+    const { ctx, deploys } = makeCtx()
+    expect(resolveGasPolicy(31337)).toBeUndefined()
+    await writeFileTier1('/docs/b.bin', new Uint8Array(20 * 1024), ctx, { storage: 'onchain' })
+    expect(deploys).toHaveLength(2)
+  })
+
+  it('with the Sepolia policy: layers are split under the ceiling and counted as signatures', async () => {
+    const { ctx, sent, estimates } = makeCtx({ gasPolicy: SEPOLIA_POLICY })
+    const receipt = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+      contentType: 'text/plain',
+    })
+    // 3M per attestation, 15M ceiling: L1 2 | L2 7 → 4 + 3 (the 3 estimated again right
+    // before they go) | L3 4 whole (12M) | L4 the /docs visibility TAG.
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 4, 3, 4, 1])
+    expect(estimates).toEqual([2, 7, 4, 3, 3, 4, 1])
+    // 2 storage deploys + 5 multiAttests.
+    expect(receipt.signatureCount).toBe(7)
+  })
+
+  it('refuses a caller mirror URI over the policy cap before any read, deploy or send', async () => {
+    const { ctx, sent, deploys, estimates } = makeCtx({ gasPolicy: SEPOLIA_POLICY })
+    const uri = `https://example.org/${'x'.repeat(2_981)}` // 3,001 bytes
+    const err = await writeFileTier1('/docs/long.txt', CONTENT, ctx, {
+      contentType: 'text/plain',
+      mirrors: [uri],
+    }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/3001-byte URI, over this chain's 3000-byte/)
+    expect(sent).toHaveLength(0)
+    expect(deploys).toHaveLength(0)
+    expect(estimates).toHaveLength(0)
+  })
+
+  it('the auto on-chain cap becomes the chain chunk size (9,400 B on Sepolia)', async () => {
+    const atCap = makeCtx({ gasPolicy: SEPOLIA_POLICY })
+    await writeFileTier1('/docs/c.bin', new Uint8Array(9_400), atCap.ctx)
+    expect(atCap.deploys).toHaveLength(2)
+    // Both deploys carry an explicit limit, never above 2^24: a 9,400-byte chunk is
+    // ~14.8M (× 1.2 → clamped to 2^24); the manager is small.
+    expect(atCap.deploys[0]?.gas).toBe(16_777_216n)
+    expect((atCap.deploys[1]?.gas ?? 0n) > 0n).toBe(true)
+    expect((atCap.deploys[1]?.gas ?? 2n ** 25n) < 2n ** 24n).toBe(true)
+    // Without a policy the wallet estimates, as before.
+    const plain = makeCtx()
+    await writeFileTier1('/docs/p.bin', new Uint8Array(100), plain.ctx)
+    expect(plain.deploys.every((d) => d.gas === undefined)).toBe(true)
+
+    const over = makeCtx({ gasPolicy: SEPOLIA_POLICY })
+    const err = await writeFileTier1('/docs/d.bin', new Uint8Array(9_401), over.ctx).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('PayloadTooLarge')
+    expect((err as { limit?: number }).limit).toBe(9_400)
+    expect(String((err as Error).message)).toMatch(
+      /caps an on-chain chunk at 9400 bytes per transaction/,
+    )
+    expect(over.deploys).toHaveLength(0)
+    expect(over.sent).toHaveLength(0)
+  })
+
+  it('a smaller onchainAutoLimit still wins under a policy (min of the two)', async () => {
+    const { ctx, deploys } = makeCtx({ gasPolicy: SEPOLIA_POLICY, onchainAutoLimit: 4_096 })
+    const err = await writeFileTier1('/docs/e.bin', new Uint8Array(5_000), ctx).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('PayloadTooLarge')
+    expect((err as { limit?: number }).limit).toBe(4_096)
+    // The cap is the client's own, so forcing on-chain is still offered.
+    expect(String((err as Error).message)).toMatch(/storage: "onchain"/)
+    expect(deploys).toHaveLength(0)
+  })
+
+  it('an explicit { storage: "onchain" } over the chain chunk size throws MultiChunkUnsupported before any deploy', async () => {
+    const { ctx, deploys, sent } = makeCtx({ gasPolicy: SEPOLIA_POLICY })
+    const err = await writeFileTier1('/docs/f.bin', new Uint8Array(9_401), ctx, {
+      storage: 'onchain',
+    }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('MultiChunkUnsupported')
+    expect((err as { maxBytes?: number }).maxBytes).toBe(9_400)
+    expect((err as { limitSource?: string }).limitSource).toBe('gas-policy')
+    expect(String((err as Error).message)).toMatch(
+      /caps an on-chain chunk at 9400 bytes per transaction/,
+    )
+    expect(deploys).toHaveLength(0)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('the built-in table holds Sepolia only', () => {
+    expect(Object.keys(GAS_POLICIES)).toEqual(['11155111'])
   })
 })

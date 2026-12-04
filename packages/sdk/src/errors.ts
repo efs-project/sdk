@@ -16,6 +16,7 @@ import {
 } from 'viem'
 import type { Hex } from 'viem'
 import { easAbi } from './eas/abi.js'
+import { isAbiRevertData } from './revert-data.js'
 
 /** Open string-union of error codes — open (`string & {}`) so adding a code is
  * never a breaking change for an exhaustive `switch`. */
@@ -88,6 +89,17 @@ export type EfsErrorCode =
    * an attacker suppress a trusted attester's redirect). NOT a spec walk status —
    * an SDK resource bound, like MaxLensesExceeded. */
   | 'RedirectScanTruncated'
+  /** Under a chain gas policy (ADR-0024), a single send's gas estimate is above
+   * `MAX_POLICY_ESTIMATE` (15,978,300: 5% headroom under 2^24), so it was not sent.
+   * For one attestation (which cannot be split) it rides as the `cause` of a
+   * `WriteNotSentError` — nothing more in that layer was sent; for an on-chain store
+   * deploy it is `OnchainGasCeilingExceeded`. */
+  | 'GasCeilingExceeded'
+  /** The chain has a gas policy (ADR-0024) but a batch's gas could not be
+   * estimated (no `estimateContractGas`, no signing account, or the estimate
+   * call failed), so the write stops closed rather than send a batch that may be
+   * too big. Rides as the `cause` of a `WriteNotSentError`. */
+  | 'GasEstimateFailed'
   // --- classifier codes (ADR-0007 §Realization) ---------------------------
   /** Wallet rejected by the user (EIP-1193 `4001`). Benign, not a failure. */
   | 'UserRejected'
@@ -707,16 +719,6 @@ const INVALID_INPUT_RPC_ERROR_CODE = -32000
 // processing transaction: reverted ...` (with `data: '0x'` for a reason-less
 // revert).
 const EXECUTION_REVERTED_TEXT = /execution reverted|VM Exception while processing transaction/i
-
-/** `true` for bytes shaped like ABI revert data: a 4-byte selector followed by
- * whole 32-byte words. A revert from a contract outside our ABI (decoding
- * failed) still has this shape; a node error string or a bare 32-byte tx hash
- * that a wallet put in `data` does not. */
-function isAbiRevertData(raw: unknown): boolean {
-  if (typeof raw !== 'string' || !isHex(raw, { strict: true })) return false
-  const n = size(raw)
-  return n >= 4 && (n - 4) % 32 === 0
-}
 
 /** `true` when `code` is on any error in `err`'s cause chain. Cycle-guarded. */
 function chainHasCode(err: unknown, code: number): boolean {

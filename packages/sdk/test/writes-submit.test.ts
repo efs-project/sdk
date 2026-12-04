@@ -1,12 +1,19 @@
 import {
+  http,
   type Address,
+  type BaseError,
   ContractFunctionRevertedError,
   type Hex,
   type Log,
+  RpcRequestError,
   type TransactionReceipt,
+  createPublicClient,
   encodeAbiParameters,
   encodeEventTopics,
+  fallback,
+  toFunctionSelector,
 } from 'viem'
+import { sepolia } from 'viem/chains'
 import { describe, expect, it } from 'vitest'
 import type { EfsSchemaUIDs } from '../src/chain/deployments.js'
 import { hashContent } from '../src/content/hash.js'
@@ -15,6 +22,9 @@ import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
 import { REF, buildFileWriteGraph } from '../src/writes/graph.js'
 import {
+  GasCeilingExceeded,
+  GasEstimateFailed,
+  type LayerResult,
   type SubmitContext,
   type SubmitPublicClient,
   type SubmitWalletClient,
@@ -59,6 +69,14 @@ const EXISTING_ANCHOR = uid(0xea00)
 const HASH_KEY = uid(0x4a51) // the contentHash key-anchor under EXISTING_DATA
 const HASH_PROP = uid(0x4a52) // the submitter's contentHash PROPERTY on EXISTING_DATA
 const ACCOUNT: Address = '0x00000000000000000000000000000000000acc01'
+/** A node that ANSWERED the estimate with an error (viem's real class for a JSON-RPC error
+ * reply): halving may help. A code-less error means no node answered, which stops at once. */
+const nodeInternalError = () =>
+  new RpcRequestError({
+    body: { method: 'eth_estimateGas' },
+    url: 'http://node.invalid',
+    error: { code: -32603, message: 'internal error' },
+  })
 
 const baseInput = {
   path: '/docs/readme.md',
@@ -178,12 +196,25 @@ interface MockChainOptions {
   extraNoiseLog?: boolean
   /** Force a wrong UID count in the receipt (drop the last log). */
   dropLastLog?: boolean
+  /** The same, on one 1-based `writeContract` call only. */
+  dropLastLogOnCall?: number
   /** Anchor slots that ALREADY exist before the write, matched on (name, forSchema). */
   claimedAnchors?: readonly ClaimedSlot[]
   /** A front-run: when `writeContract` call `call` arrives, `slot` gets claimed just
    * ahead of it, and this attempt fails the way a real race does — a simulation
    * revert (`refusal`, nothing sent) or a same-block revert (`reverted`, mined). */
   slotRace?: { call: number; slot: ClaimedSlot; as: 'refusal' | 'reverted' | 'userRejected' }
+  /** Gas the mock `estimateContractGas` charges per entry (summed per batch). */
+  gasOf?: (entry: SentLayer['entries'][number]) => bigint
+  /** 1-based estimate call that throws a code-less RPC failure. */
+  estimateThrowOnCall?: number
+  /** At estimate call `call`, `slot` gets claimed and the estimate reverts. */
+  estimateRace?: { call: number; slot: ClaimedSlot }
+  /** Leave `estimateContractGas` off the public client entirely. */
+  omitEstimate?: boolean
+  /** Runs on every estimate call (1-based `n`) before the mock prices it: may throw
+   * (a node refusing the estimate) or act (abort a signal mid-estimate). */
+  estimateHook?: (entries: SentLayer['entries'], n: number) => void
 }
 
 /** An existing anchor slot the get-or-create probe should find. */
@@ -268,7 +299,7 @@ function makeMockChain(opts: MockChainOptions = {}) {
           ),
         )
       }
-      if (opts.dropLastLog) logs.pop()
+      if (opts.dropLastLog || opts.dropLastLogOnCall === thisCall) logs.pop()
 
       const status: 'success' | 'reverted' =
         opts.receiptRevertOnCall === thisCall || race?.as === 'reverted' ? 'reverted' : 'success'
@@ -284,7 +315,36 @@ function makeMockChain(opts: MockChainOptions = {}) {
     },
   }
 
+  const estimates: SentLayer['entries'][] = []
+  const estimateAccounts: unknown[] = []
+  const gasOf = opts.gasOf ?? (() => 1_000_000n)
+  const estimateContractGas: NonNullable<SubmitPublicClient['estimateContractGas']> = async (
+    args,
+  ) => {
+    const entries: SentLayer['entries'] = []
+    for (const r of args.args[0]) {
+      for (const d of r.data) {
+        entries.push({ schema: r.schema, refUID: d.refUID, data: d.data, revocable: d.revocable })
+      }
+    }
+    estimates.push(entries)
+    estimateAccounts.push(args.account)
+    const n = estimates.length
+    if (opts.estimateThrowOnCall === n) throw nodeInternalError()
+    opts.estimateHook?.(entries, n)
+    if (opts.estimateRace?.call === n) {
+      claimed.push(opts.estimateRace.slot)
+      throw new ContractFunctionRevertedError({
+        abi: [],
+        functionName: 'multiAttest',
+        message: 'DuplicateFileName()',
+      })
+    }
+    return entries.reduce((sum, e) => sum + gasOf(e), 0n)
+  }
+
   const publicClient: SubmitPublicClient = {
+    ...(opts.omitEstimate ? {} : { estimateContractGas }),
     // The hardlink self-authorship gate's EAS read (r3741157003): by default the
     // mock reports the submitting ACCOUNT as the DATA author (self-authored);
     // `hardlinkAuthor` overrides it to simulate a foreign DATA.
@@ -390,6 +450,8 @@ function makeMockChain(opts: MockChainOptions = {}) {
   return {
     ctx,
     sent,
+    estimates,
+    estimateAccounts,
     get callCount() {
       return callIndex
     },
@@ -1402,5 +1464,976 @@ describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-sen
     const { ctx } = makeMockChain({ sendErrorOnCall: { call: 2, error } })
     const err = await submitWriteTier1(plan, ctx).catch((e) => e)
     expect(err).toBeInstanceOf(WriteNotSentError)
+  })
+})
+
+// ── Gas ceiling (ADR-0024): split a layer's multiAttest under maxBatchGas ─────
+
+describe('submitWriteTier1 — per-chain gas ceiling (maxBatchGas, ADR-0024)', () => {
+  // Rough live-Sepolia record prices (scripts/gas-survey RESULTS.md, rounded).
+  const sepoliaLike = (e: { schema: Hex }): bigint => {
+    switch (e.schema) {
+      case SCHEMAS.data:
+        return 900_000n
+      case SCHEMAS.anchor:
+        return 3_000_000n
+      case SCHEMAS.mirror:
+        return 2_400_000n
+      case SCHEMAS.property:
+        return 1_300_000n
+      case SCHEMAS.pin:
+        return 4_000_000n
+      default:
+        return 3_900_000n
+    }
+  }
+  const CEILING = 15_000_000n
+  const withCeiling = (ctx: SubmitContext, maxBatchGas = CEILING): SubmitContext => ({
+    ...ctx,
+    maxBatchGas,
+  })
+  const minted = (i: number) => uid(0xd000 + i)
+  const definitionOf = (data: Hex) => (pinEnc.decodeData(data)[0] as string).toLowerCase()
+  const L2_REFS = [
+    'mirror:0',
+    'anchor:contentType',
+    'prop:contentType',
+    'anchor:contentHash',
+    'prop:contentHash',
+    'anchor:size',
+    'prop:size',
+  ]
+
+  it('no policy ⇒ zero estimate calls and the exact same sends as a client without the method', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const a = makeMockChain()
+    const b = makeMockChain({ omitEstimate: true })
+    await submitWriteTier1(plan, a.ctx)
+    await submitWriteTier1(plan, b.ctx)
+    expect(a.estimates).toHaveLength(0)
+    expect(a.sent).toHaveLength(3)
+    expect(
+      JSON.stringify(
+        a.sent.map((l) => l.args),
+        (_k, v) => (typeof v === 'bigint' ? `${v}n` : v),
+      ),
+    ).toBe(
+      JSON.stringify(
+        b.sent.map((l) => l.args),
+        (_k, v) => (typeof v === 'bigint' ? `${v}n` : v),
+      ),
+    )
+  })
+
+  it('the graph already emits the placement PIN LAST in its layer (no-policy path unchanged)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const pinLayer = plan.attestations.find((a) => a.ref === REF.PLACEMENT_PIN)?.layer
+    const layerRefs = plan.attestations.filter((a) => a.layer === pinLayer).map((a) => a.ref)
+    expect(layerRefs.at(-1)).toBe(REF.PLACEMENT_PIN)
+    const { ctx, sent } = makeMockChain()
+    await submitWriteTier1(plan, ctx)
+    const last = sent[2]?.entries.at(-1)
+    expect(last?.refUID).toBe(minted(0)) // the DATA
+    expect(definitionOf(last?.data as Hex)).toBe(minted(1).toLowerCase()) // the file ANCHOR
+  })
+
+  it('splits over-ceiling layers in emission order and threads part UIDs into the next layer', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent, estimates, estimateAccounts } = makeMockChain({ gasOf: sepoliaLike })
+    const result = await submitWriteTier1(plan, withCeiling(ctx))
+
+    // L1 whole; L2 (15.3M) as MIRROR + 3 key ANCHORs, then 3 PROPERTYs; L3 (16M) as 2 + 2.
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 4, 3, 2, 2])
+    expect(sent[1]?.entries.map((e) => e.schema)).toEqual([
+      SCHEMAS.mirror,
+      SCHEMAS.anchor,
+      SCHEMAS.anchor,
+      SCHEMAS.anchor,
+    ])
+    expect(sent[2]?.entries.every((e) => e.schema === SCHEMAS.property)).toBe(true)
+    // Estimates: L1 once; L2 7 → 4, then the remaining 3 (all sized before any is
+    // sent), then the 3 again right before they go; L3 4 → 2, the remaining 2, and
+    // those 2 again before they go.
+    expect(estimates.map((e) => e.length)).toEqual([2, 7, 4, 3, 3, 4, 2, 2, 2])
+    // Estimated as the signing account.
+    expect(new Set(estimateAccounts)).toEqual(new Set([ACCOUNT]))
+
+    // Mint order: DATA d000, fileAnchor d001 | mirror d002, anchors d003–d005 |
+    // props d006–d008 | pin:contentType d009, pin:contentHash d00a | pin:size d00b, placement d00c.
+    expect(result.uids.get(REF.keyAnchor('contentType'))).toBe(minted(3))
+    expect(result.uids.get(REF.property('contentType'))).toBe(minted(6))
+    // The binding PIN in L3 part 1 threads BOTH L2 parts: definition from part 1, refUID from part 2.
+    const ctPin = sent[3]?.entries[0]
+    expect(ctPin?.refUID).toBe(minted(6))
+    expect(definitionOf(ctPin?.data as Hex)).toBe(minted(3).toLowerCase())
+    expect(result.placementPinUID).toBe(minted(12))
+    expect(result.layerTxHashes).toHaveLength(5)
+  })
+
+  it('keeps the placement PIN in the LAST part of its layer', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ gasOf: sepoliaLike })
+    await submitWriteTier1(plan, withCeiling(ctx))
+    const pinParts = sent.filter((l) => l.entries.every((e) => e.schema === SCHEMAS.pin))
+    expect(pinParts).toHaveLength(2)
+    // Part 1 holds only binding PINs (refUID = a PROPERTY, never the DATA).
+    expect(pinParts[0]?.entries.some((e) => e.refUID === minted(0))).toBe(false)
+    const last = pinParts[1]?.entries.at(-1)
+    expect(last?.refUID).toBe(minted(0))
+    expect(definitionOf(last?.data as Hex)).toBe(minted(1).toLowerCase())
+  })
+
+  it("moves a hand-built plan's placement PIN to the last part — only under a ceiling", async () => {
+    const built = buildFileWriteGraph(bytesInput)
+    const pin = built.attestations.find((a) => a.ref === REF.PLACEMENT_PIN)
+    if (pin === undefined) throw new Error('fixture: no placement PIN')
+    // Put the placement PIN FIRST in its layer (a valid plan: same layer, same refs).
+    const firstPinAt = built.attestations.findIndex((a) => a.layer === pin.layer)
+    const rest = built.attestations.filter((a) => a !== pin)
+    const plan = {
+      ...built,
+      attestations: [...rest.slice(0, firstPinAt), pin, ...rest.slice(firstPinAt)],
+    }
+
+    const plain = makeMockChain({ gasOf: sepoliaLike })
+    await submitWriteTier1(plan, plain.ctx)
+    expect(plain.sent[2]?.entries[0]?.refUID).toBe(minted(0)) // no policy: plan order kept
+
+    const split = makeMockChain({ gasOf: sepoliaLike })
+    await submitWriteTier1(plan, withCeiling(split.ctx))
+    expect(split.sent.map((l) => l.entries.length)).toEqual([2, 4, 3, 2, 2])
+    expect(split.sent[3]?.entries.some((e) => e.refUID === minted(0))).toBe(false)
+    expect(split.sent[4]?.entries.at(-1)?.refUID).toBe(minted(0))
+  })
+
+  it('halves repeatedly, down to single attestations, re-estimating each remainder', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ gasOf: sepoliaLike })
+    const result = await submitWriteTier1(plan, withCeiling(ctx, 6_000_000n))
+    // L2: 7 → 4 → 2 (MIRROR + ANCHOR, 5.4M); rest 5 → 3 → 2 (2 ANCHORs, 6.0M); rest 3 PROPERTYs.
+    // L3: each 4M PIN alone.
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 2, 2, 3, 1, 1, 1, 1])
+    expect(sent.at(-1)?.entries[0]?.refUID).toBe(minted(0)) // placement PIN last
+    expect(result.layers.map((l) => l.layer)).toEqual([1, 2, 2, 2, 3, 3, 3, 3])
+  })
+
+  it('one attestation over the ceiling ⇒ WriteNotSentError(GasCeilingExceeded), nothing sent in its layer', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({
+      gasOf: (e) => (e.schema === SCHEMAS.mirror ? 20_000_000n : sepoliaLike(e)),
+    })
+    const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1) // only L1; nothing of L2
+    const w = err as WriteNotSentError
+    expect(w.layer).toBe(2)
+    expect([...w.failedRefs].sort()).toEqual([...L2_REFS].sort())
+    expect([...w.landed.keys()]).toEqual([REF.DATA, REF.FILE_ANCHOR])
+    const cause = w.cause as GasCeilingExceeded
+    expect(cause).toBeInstanceOf(GasCeilingExceeded)
+    expect(cause.code).toBe('GasCeilingExceeded')
+    expect(cause.ref).toBe('mirror:0')
+    expect(cause.estimate).toBe(20_000_000n)
+    expect(cause.ceiling).toBe(15_978_300n)
+  })
+
+  it('a lone attestation over the split target but inside 5% headroom is sent; one gas over is not', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const mirrorAt = (gas: bigint) =>
+      makeMockChain({ gasOf: (e) => (e.schema === SCHEMAS.mirror ? gas : sepoliaLike(e)) })
+    const at = mirrorAt(15_978_300n)
+    await submitWriteTier1(plan, withCeiling(at.ctx))
+    const mirrorPart = at.sent.find((l) => l.entries.some((e) => e.schema === SCHEMAS.mirror))
+    expect(mirrorPart?.entries).toHaveLength(1)
+    expect(mirrorPart?.args.gas).toBe(16_777_216n)
+
+    const over = mirrorAt(15_978_301n)
+    const err = await submitWriteTier1(plan, withCeiling(over.ctx)).catch((e) => e)
+    expect((err as WriteNotSentError).cause).toBeInstanceOf(GasCeilingExceeded)
+    expect(((err as WriteNotSentError).cause as GasCeilingExceeded).ref).toBe('mirror:0')
+    expect(over.sent).toHaveLength(1) // only L1; nothing of L2
+  })
+
+  it('a split target above the headroom limit still never sends a part over 15,978,300', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ gasOf: () => 9_000_000n })
+    await submitWriteTier1(plan, withCeiling(ctx, 30_000_000n))
+    for (const l of sent) expect(BigInt(l.entries.length) * 9_000_000n <= 15_978_300n).toBe(true)
+    expect(sent.every((l) => l.entries.length === 1)).toBe(true)
+  })
+
+  it('a failed estimate of several records halves instead of stopping (S1)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ gasOf: sepoliaLike, estimateThrowOnCall: 2 })
+    await submitWriteTier1(plan, withCeiling(ctx))
+    // L2's 7-record estimate failed; its first half (4) estimated and went first.
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 4, 3, 2, 2])
+  })
+
+  it('a node that refuses to estimate over its own gas cap still gets split', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const NODE_CAP = 12_000_000n
+    const { ctx, sent } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (entries) => {
+        const gas = entries.reduce((sum, e) => sum + sepoliaLike(e), 0n)
+        if (gas > NODE_CAP) {
+          throw Object.assign(new Error(`gas required exceeds allowance (${NODE_CAP})`), {
+            code: -32000,
+          })
+        }
+      },
+    })
+    await submitWriteTier1(plan, withCeiling(ctx))
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 4, 3, 2, 2])
+  })
+
+  it('a single record that cannot be estimated ⇒ WriteNotSentError(GasEstimateFailed)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent, estimates } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (entries) => {
+        if (entries.some((e) => e.schema === SCHEMAS.mirror)) throw nodeInternalError()
+      },
+    })
+    const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    // 7 → 4 → 2 → 1 (the MIRROR alone), every one refused.
+    expect(estimates.slice(1).map((e) => e.length)).toEqual([7, 4, 2, 1])
+    const w = err as WriteNotSentError
+    expect(w.layer).toBe(2)
+    expect([...w.failedRefs].sort()).toEqual([...L2_REFS].sort())
+    expect(w.notSentRefs).toEqual([])
+    expect(w.landed.size).toBe(2)
+    expect(w.cause).toBeInstanceOf(GasEstimateFailed)
+    expect((w.cause as GasEstimateFailed).code).toBe('GasEstimateFailed')
+    expect((w.cause as GasEstimateFailed).refs).toEqual(['mirror:0'])
+    expect(String(((w.cause as Error).cause as Error).message)).toMatch(/internal error/)
+  })
+
+  it('a node that cannot estimate at all fails the FIRST layer with nothing sent', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: () => {
+        throw new Error('fetch failed: estimate socket hang up')
+      },
+    })
+    const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect((err as WriteNotSentError).landed.size).toBe(0)
+    expect((err as WriteNotSentError).cause).toBeInstanceOf(GasEstimateFailed)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('an estimate revert the slot race does not explain is reported as the revert itself', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const revert = new ContractFunctionRevertedError({
+      abi: [],
+      functionName: 'multiAttest',
+      message: 'InvalidTransport()',
+    })
+    const { ctx, sent, estimates } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (_entries, n) => {
+        if (n === 2) throw revert
+      },
+    })
+    const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    expect(estimates).toHaveLength(2) // a revert is not halved
+    expect((err as WriteNotSentError).cause).toBe(revert)
+  })
+
+  it('a missing estimateContractGas fails CLOSED before anything is sent', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ omitEstimate: true })
+    const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(0)
+    expect((err as WriteNotSentError).cause).toBeInstanceOf(GasEstimateFailed)
+    expect(String(((err as WriteNotSentError).cause as Error).message)).toMatch(
+      /no estimateContractGas/,
+    )
+  })
+
+  it('refuses a non-positive maxBatchGas before layer 1', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent, estimates } = makeMockChain()
+    const err = await submitWriteTier1(plan, withCeiling(ctx, 0n)).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(sent).toHaveLength(0)
+    expect(estimates).toHaveLength(0)
+  })
+
+  it('a refused send in part 2 ⇒ landed includes part 1, failedRefs are part 2 only', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx } = makeMockChain({ gasOf: sepoliaLike, revertOnCall: 3 })
+    const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    const w = err as WriteNotSentError
+    expect(w.layer).toBe(2)
+    expect(w.failedRefs).toEqual(['prop:contentType', 'prop:contentHash', 'prop:size'])
+    expect(w.notSentRefs).toEqual([]) // the last part: nothing of the layer after it
+    expect([...w.landed.keys()]).toEqual([
+      REF.DATA,
+      REF.FILE_ANCHOR,
+      'mirror:0',
+      'anchor:contentType',
+      'anchor:contentHash',
+      'anchor:size',
+    ])
+  })
+
+  it('a mined revert in the last PIN part leaves the file unplaced, carrying the earlier part', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx } = makeMockChain({ gasOf: sepoliaLike, receiptRevertOnCall: 5 })
+    const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteRevertedError)
+    const w = err as WriteRevertedError
+    expect(w.mined).toBe(true)
+    expect(w.layer).toBe(3)
+    expect(w.failedRefs).toEqual(['pin:size', REF.PLACEMENT_PIN])
+    expect(w.notSentRefs).toEqual([])
+    expect(w.landed.has('pin:contentType')).toBe(true)
+    expect(w.landed.has(REF.PLACEMENT_PIN)).toBe(false)
+  })
+
+  it('a refused FIRST PIN part names the rest of the layer, placement PIN included, as not sent (M1)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ gasOf: sepoliaLike, revertOnCall: 4 })
+    const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(3)
+    const w = err as WriteNotSentError
+    expect(w.layer).toBe(3)
+    expect(w.failedRefs).toEqual(['pin:contentType', 'pin:contentHash'])
+    expect(w.notSentRefs).toEqual(['pin:size', REF.PLACEMENT_PIN])
+    expect(w.message).toMatch(/rest of this layer was NOT sent \(2 attestation\(s\): pin:size, /)
+  })
+
+  it('every failure after the split carries notSentRefs: reverted, send-unknown (M1)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const props = ['prop:contentType', 'prop:contentHash', 'prop:size']
+    const reverted = await submitWriteTier1(
+      plan,
+      withCeiling(makeMockChain({ gasOf: sepoliaLike, receiptRevertOnCall: 2 }).ctx),
+    ).catch((e) => e)
+    expect(reverted).toBeInstanceOf(WriteRevertedError)
+    expect((reverted as WriteRevertedError).failedRefs).toHaveLength(4)
+    expect((reverted as WriteRevertedError).notSentRefs).toEqual(props)
+
+    const unknown = await submitWriteTier1(
+      plan,
+      withCeiling(makeMockChain({ gasOf: sepoliaLike, transportErrorOnCall: 2 }).ctx),
+    ).catch((e) => e)
+    expect(unknown).toBeInstanceOf(WriteSendUnknownError)
+    expect((unknown as WriteSendUnknownError).refs).toHaveLength(4)
+    expect((unknown as WriteSendUnknownError).notSentRefs).toEqual(props)
+  })
+
+  it('notSentRefs on the remaining post-split paths: receipt unknown, UIDs unknown (M1)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const props = ['prop:contentType', 'prop:contentHash', 'prop:size']
+    const unconfirmed = await submitWriteTier1(
+      plan,
+      withCeiling(makeMockChain({ gasOf: sepoliaLike, receiptThrowOnCall: 2 }).ctx),
+    ).catch((e) => e)
+    expect(unconfirmed).toBeInstanceOf(WriteRevertedError)
+    expect((unconfirmed as WriteRevertedError).mined).toBe(false)
+    expect((unconfirmed as WriteRevertedError).notSentRefs).toEqual(props)
+
+    const uidsUnknown = await submitWriteTier1(
+      plan,
+      withCeiling(makeMockChain({ gasOf: sepoliaLike, dropLastLogOnCall: 2 }).ctx),
+    ).catch((e) => e)
+    expect(uidsUnknown).toBeInstanceOf(WriteUidsUnknownError)
+    expect((uidsUnknown as WriteUidsUnknownError).mintedRefs).toHaveLength(4)
+    expect((uidsUnknown as WriteUidsUnknownError).notSentRefs).toEqual(props)
+  })
+
+  it('sends every part with an explicit gas limit: its estimate + 20%, at most 2^24', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ gasOf: sepoliaLike })
+    await submitWriteTier1(plan, withCeiling(ctx))
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 4, 3, 2, 2])
+    for (const l of sent) {
+      const estimate = l.entries.reduce((sum, e) => sum + sepoliaLike(e), 0n)
+      const expected = (estimate * 6n) / 5n < 2n ** 24n ? (estimate * 6n) / 5n : 2n ** 24n
+      expect(l.args.gas).toBe(expected)
+      expect((l.args.gas ?? 0n) <= 2n ** 24n).toBe(true)
+    }
+  })
+
+  it('a part estimated at the full 15M ceiling is sent with exactly 2^24', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ gasOf: () => 7_500_000n })
+    await submitWriteTier1(plan, withCeiling(ctx))
+    expect(sent[0]?.entries).toHaveLength(2) // 2 × 7.5M = 15M: fits, sent whole
+    expect(sent[0]?.args.gas).toBe(16_777_216n)
+  })
+
+  // ── Real error shapes (viem's own http/fallback transports, not made-up errors) ──
+  // The MIRROR's layer (L2) is estimated through a real viem client whose node answers
+  // with each shape; every other layer estimates normally. Each case asserts whether the
+  // batch was halved (the estimate sizes), what was sent, the error class and its text.
+  type NodeAnswer =
+    | { error: { code: number; message: string; data?: Hex } }
+    | { status: number; error?: { code: number; message: string } }
+    | 'hang'
+  const httpNode = (a: NodeAnswer, i: number) =>
+    http(`http://127.0.0.${i + 1}:1`, {
+      retryCount: 0,
+      timeout: 100,
+      fetchFn: async (_url, init) => {
+        const { id } = JSON.parse(String(init?.body)) as { id: number }
+        if (a === 'hang') {
+          return new Promise<Response>((_res, rej) =>
+            init?.signal?.addEventListener('abort', () => rej(init.signal?.reason)),
+          )
+        }
+        if ('status' in a) {
+          // A provider answers a rate limit either as plain text or as a JSON-RPC body.
+          if (a.error === undefined) return new Response('rate limited', { status: a.status })
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: a.error }), {
+            status: a.status,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id, error: a.error }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+  const realNode = (answers: NodeAnswer[]) =>
+    createPublicClient({
+      chain: sepolia,
+      transport:
+        answers.length === 1
+          ? httpNode(answers[0] as NodeAnswer, 0)
+          : fallback(answers.map(httpNode), { retryCount: 0 }),
+    })
+  /** The mock chain, with every estimate of a batch holding the MIRROR sent to a real node. */
+  const answeringL2 = (
+    answers: NodeAnswer[],
+    failWhen = (e: { schema: Hex }[]) => e.some((x) => x.schema === SCHEMAS.mirror),
+    via: 'contract' | 'raw' = 'contract',
+  ) => {
+    const chain = makeMockChain({ gasOf: sepoliaLike })
+    const base = chain.ctx.publicClient.estimateContractGas
+    if (base === undefined) throw new Error('mock has no estimate')
+    const node = realNode(answers)
+    const estimateContractGas: typeof base = async (args) => {
+      const gas = await base(args) // records the batch in chain.estimates
+      const entries = args.args[0].flatMap((r) => r.data.map(() => ({ schema: r.schema })))
+      if (!failWhen(entries)) return gas
+      if (via === 'raw') {
+        // A wrapper that estimates the encoded call itself: viem leaves the revert
+        // undecoded (ExecutionRevertedError); the selector is only on the inner RpcRequestError.
+        return node.estimateGas({
+          account: '0x0000000000000000000000000000000000000001',
+          to: '0x0000000000000000000000000000000000000002',
+          data: '0x',
+        })
+      }
+      return node.estimateContractGas(args as Parameters<typeof node.estimateContractGas>[0])
+    }
+    return {
+      ...chain,
+      ctx: withCeiling({
+        ...chain.ctx,
+        publicClient: { ...chain.ctx.publicClient, estimateContractGas },
+      }),
+    }
+  }
+  const REASON_DATA =
+    `0x08c379a0${encodeAbiParameters([{ type: 'string' }], ['Nope']).slice(2)}` as Hex
+  const NAMED_REVERT = {
+    error: { code: 3, message: 'execution reverted: Nope', data: REASON_DATA },
+  }
+  const l2Sizes = (estimates: readonly unknown[][]) => estimates.slice(1).map((e) => e.length)
+  const notSent = async (answers: NodeAnswer[]) => {
+    const { ctx, sent, estimates } = answeringL2(answers)
+    const err = await submitWriteTier1(buildFileWriteGraph(bytesInput), ctx).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    const w = err as WriteNotSentError
+    expect(w.layer).toBe(2)
+    expect(w.message).toMatch(/never broadcast/)
+    expect(sent).toHaveLength(1) // L1 only: nothing of the MIRROR's layer
+    return { w, sizes: l2Sizes(estimates) }
+  }
+  const revertReason = (e: unknown) =>
+    (
+      (e as BaseError).walk(
+        (x) => x instanceof ContractFunctionRevertedError,
+      ) as ContractFunctionRevertedError | null
+    )?.reason
+
+  it('real shape — code 3 with a reason: stops at once, reported as the revert; the reason stays on .cause', async () => {
+    const { w, sizes } = await notSent([NAMED_REVERT])
+    expect(sizes).toEqual([7])
+    expect(w.message).toMatch(/Contract reverted with Error\(<string, 4 chars>\)\./)
+    // Deliberately not echoed into SDK text (#24 security review); the full reason is on .cause.
+    expect(w.message).not.toMatch(/Nope/)
+    expect(revertReason(w.cause)).toBe('Nope')
+  })
+
+  it('real shape — code 3 with a custom-error selector: stops at once, named in the text', async () => {
+    const { w, sizes } = await notSent([
+      {
+        error: {
+          code: 3,
+          message: 'execution reverted',
+          data: toFunctionSelector('InvalidSchema()'),
+        },
+      },
+    ])
+    expect(sizes).toEqual([7])
+    expect(w.message).toMatch(/revert: InvalidSchema/)
+  })
+
+  for (const [name, answer, detail] of [
+    [
+      '-32000 bare "execution reverted"',
+      { error: { code: -32000, message: 'execution reverted' } },
+      /Execution reverted for an unknown reason/,
+    ],
+    [
+      // A wallet or proxy that puts a 32-byte tx hash in `data`: not ABI revert data.
+      '-32603 carrying a tx hash in data',
+      {
+        error: {
+          code: -32603,
+          message: 'Internal error',
+          data: `0x${'ab'.repeat(32)}`,
+        },
+      },
+      /./,
+    ],
+    [
+      "-32000 at the node's gas cap",
+      { error: { code: -32000, message: 'gas required exceeds allowance (16777216)' } },
+      /gas required exceeds allowance/,
+    ],
+    [
+      '-32603 internal error',
+      { error: { code: -32603, message: 'internal error' } },
+      /internal error/,
+    ],
+  ] as const) {
+    it(`real shape — ${name}: halved down to the MIRROR alone, then GasEstimateFailed`, async () => {
+      const { w, sizes } = await notSent([answer])
+      expect(sizes).toEqual([7, 4, 2, 1])
+      expect(w.cause).toBeInstanceOf(GasEstimateFailed)
+      expect((w.cause as GasEstimateFailed).refs).toEqual(['mirror:0'])
+      expect((w.cause as GasEstimateFailed).message).toMatch(/the estimate call failed/)
+      expect((w.cause as GasEstimateFailed).message).toMatch(detail)
+    })
+  }
+
+  for (const [name, answers, text] of [
+    [
+      '-32000 insufficient funds',
+      [
+        {
+          error: {
+            code: -32000,
+            message: 'insufficient funds for gas * price + value: balance 0, tx cost 1, overshot 1',
+          },
+        },
+      ],
+      /cannot pay for this gas/,
+    ],
+    ['HTTP 429', [{ status: 429 }], /no RPC endpoint answered/],
+    // viem ≥ 2.52 returns a non-2xx JSON-RPC body as that RPC error, not HttpRequestError.
+    [
+      'HTTP 429 with a JSON-RPC body (Alchemy-style code 429)',
+      [{ status: 429, error: { code: 429, message: 'Your app has exceeded its capacity' } }],
+      /no RPC endpoint answered/,
+    ],
+    [
+      '-32005 limit exceeded (Infura-style)',
+      [{ error: { code: -32005, message: 'project ID request rate exceeded' } }],
+      /no RPC endpoint answered/,
+    ],
+    ['a timeout', ['hang'], /no RPC endpoint answered/],
+    // viem's fallback keeps only the LAST endpoint's error: a revert worded outside
+    // /execution reverted/ (here a Nethermind-style -32015) then a 429 reads as unanswered.
+    [
+      'fallback: an odd-worded revert, then a 429',
+      [
+        { error: { code: -32015, message: 'VM execution error.', data: REASON_DATA } },
+        { status: 429 },
+      ],
+      /no RPC endpoint answered/,
+    ],
+  ] as const) {
+    it(`real shape — ${name}: stops at once (no halving), GasEstimateFailed, nothing in the layer sent`, async () => {
+      const { w, sizes } = await notSent([...answers] as NodeAnswer[])
+      expect(sizes).toEqual([7])
+      expect(w.cause).toBeInstanceOf(GasEstimateFailed)
+      expect((w.cause as GasEstimateFailed).refs).toHaveLength(7)
+      expect((w.cause as GasEstimateFailed).message).toMatch(text)
+    })
+  }
+
+  it('real shape — fallback: a standard revert, then a 429: viem stops at the revert, so it is reported as the revert', async () => {
+    const { w, sizes } = await notSent([NAMED_REVERT, { status: 429 }])
+    expect(sizes).toEqual([7])
+    expect(revertReason(w.cause)).toBe('Nope')
+  })
+
+  it('a LATER part of a layer that cannot be sent stops the layer before ANY part of it is sent', async () => {
+    // Ceiling 6M splits L3 into single PINs. The placement PIN (always last) alone is
+    // 16M, over the 15,978,300 single-send limit. Every L3 part is estimated before the
+    // first is sent, so not one PIN goes out; estimating part by part would have sent
+    // three PINs and then refused the placement.
+    const plan = buildFileWriteGraph(bytesInput)
+    const isPlacement = (e: { schema: Hex; refUID: Hex }) =>
+      e.schema === SCHEMAS.pin && e.refUID === minted(0)
+    const { ctx, sent } = makeMockChain({
+      gasOf: (e) => (isPlacement(e as { schema: Hex; refUID: Hex }) ? 16_000_000n : sepoliaLike(e)),
+    })
+    const err = await submitWriteTier1(plan, withCeiling(ctx, 6_000_000n)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect((err as WriteNotSentError).layer).toBe(3)
+    expect((err as WriteNotSentError).cause).toBeInstanceOf(GasCeilingExceeded)
+    // L1 and L2's three parts landed; NOT ONE of L3's four PINs was sent.
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 2, 2, 3])
+  })
+
+  it('a slot race on a sent part plans the rest of the layer again, in order', async () => {
+    // L2 splits at 6M; its first part reverts on chain because a planned anchor slot was
+    // claimed. The anchor is rebound and the WHOLE remainder is partitioned again, so
+    // the raced part's records go next, not after parts queued for the old remainder.
+    const plan = buildFileWriteGraph(bytesInput)
+    const slot = { name: 'contentType', forSchema: SCHEMAS.property, uid: uid(0x6a13) }
+    const { ctx, sent } = makeMockChain({
+      gasOf: sepoliaLike,
+      slotRace: { call: 2, slot, as: 'reverted' },
+    })
+    const result = await submitWriteTier1(plan, withCeiling(ctx, 6_000_000n))
+    expect(result.reused.get(REF.keyAnchor('contentType'))).toBe(slot.uid)
+    expect(result.revertedAttemptTxHashes).toHaveLength(1)
+    // The emission order of L2 after the race: the MIRROR first, in the first part again.
+    const l2 = sent.slice(1, -4)
+    expect(l2[0]?.entries.some((e) => e.schema === SCHEMAS.mirror)).toBe(true)
+    expect(l2[1]?.entries.some((e) => e.schema === SCHEMAS.mirror)).toBe(true)
+  })
+
+  it('real shape — an undecoded custom error (raw estimateGas): the selector on the inner RpcRequestError stops at once', async () => {
+    const { ctx, sent, estimates } = answeringL2([NAMED_REVERT], undefined, 'raw')
+    const err = await submitWriteTier1(buildFileWriteGraph(bytesInput), ctx).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    expect(l2Sizes(estimates)).toEqual([7])
+    // viem did not decode it: no ContractFunctionRevertedError in the chain.
+    expect(revertReason((err as WriteNotSentError).cause)).toBeUndefined()
+  })
+
+  it('a client outside viem: a code-less error (ethers puts a string code there) is halved, not called unanswered', async () => {
+    const { ctx, sent, estimates } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (entries) => {
+        if (entries.some((e) => e.schema === SCHEMAS.mirror)) {
+          throw Object.assign(new Error('missing revert data'), { code: 'CALL_EXCEPTION' })
+        }
+      },
+    })
+    const err = await submitWriteTier1(buildFileWriteGraph(bytesInput), withCeiling(ctx)).catch(
+      (e) => e,
+    )
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    expect(estimates.slice(1).map((e) => e.length)).toEqual([7, 4, 2, 1])
+    expect((err as WriteNotSentError).cause).toBeInstanceOf(GasEstimateFailed)
+    expect(((err as WriteNotSentError).cause as GasEstimateFailed).message).toMatch(
+      /the estimate call failed/,
+    )
+  })
+
+  // bytesInput under sepoliaLike sizes L2 as 7 → 4 + 3: estimate 5 is the 3-record part
+  // again, right before it is sent (the 4 have landed by then).
+  it('a later part is estimated again right before it is sent: a revert then stops it unsent', async () => {
+    const { ctx, sent, estimates } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (_entries, n) => {
+        if (n === 5) {
+          throw new ContractFunctionRevertedError({
+            abi: [],
+            functionName: 'multiAttest',
+            message: 'InvalidTransport()',
+          })
+        }
+      },
+    })
+    const err = await submitWriteTier1(buildFileWriteGraph(bytesInput), withCeiling(ctx)).catch(
+      (e) => e,
+    )
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    const w = err as WriteNotSentError
+    expect(w.layer).toBe(2)
+    expect(estimates.map((e) => e.length)).toEqual([2, 7, 4, 3, 3])
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 4]) // the 3 never went
+    expect(w.landed.size).toBe(2 + 4)
+    expect(w.cause).toBeInstanceOf(ContractFunctionRevertedError)
+  })
+
+  it('a later part that no longer fits when estimated again plans the rest of the layer again', async () => {
+    let call = 0
+    const { ctx, sent, estimates } = makeMockChain({
+      // The re-estimate of the 3-record part (call 5) comes back at 6M a record (18M).
+      gasOf: (e) => (call === 5 ? 6_000_000n : sepoliaLike(e)),
+      estimateHook: (_entries, n) => {
+        call = n
+      },
+    })
+    await submitWriteTier1(buildFileWriteGraph(bytesInput), withCeiling(ctx))
+    // 3 (over) → 2: the part changed, so the remaining 3 are sized again (and fit).
+    expect(estimates.slice(0, 7).map((e) => e.length)).toEqual([2, 7, 4, 3, 3, 2, 3])
+    expect(sent.slice(0, 3).map((l) => l.entries.length)).toEqual([2, 4, 3])
+  })
+
+  it('a later part goes with the gas limit of its fresh estimate, not the stale one', async () => {
+    let call = 0
+    const { ctx, sent } = makeMockChain({
+      // The 3 PROPERTYs were sized at 3.9M; right before sending they estimate 13.5M.
+      gasOf: (e) => (call === 5 ? 4_500_000n : sepoliaLike(e)),
+      estimateHook: (_entries, n) => {
+        call = n
+      },
+    })
+    await submitWriteTier1(buildFileWriteGraph(bytesInput), withCeiling(ctx))
+    expect(sent[2]?.entries).toHaveLength(3)
+    expect(sent[2]?.args.gas).toBe(16_200_000n) // 13.5M × 1.2, not 3.9M × 1.2
+  })
+
+  it('a client outside viem: an EIP-1193-shaped { code: 3, data } revert stops at once as the revert', async () => {
+    // SubmitPublicClient is structural, so a non-viem client can throw the bare JSON-RPC
+    // error object. It carries a code and revert data: a named revert, never halved.
+    const { ctx, sent, estimates } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (entries) => {
+        if (entries.some((e) => e.schema === SCHEMAS.mirror)) {
+          throw Object.assign(new Error('execution reverted: Nope'), { code: 3, data: REASON_DATA })
+        }
+      },
+    })
+    const err = await submitWriteTier1(buildFileWriteGraph(bytesInput), withCeiling(ctx)).catch(
+      (e) => e,
+    )
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    expect(estimates.slice(1).map((e) => e.length)).toEqual([7])
+    expect((err as WriteNotSentError).message).toMatch(/never broadcast/)
+  })
+
+  it('without a ceiling no gas field is sent (the wallet estimates, as before)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent, estimates } = makeMockChain({ gasOf: sepoliaLike })
+    await submitWriteTier1(plan, ctx)
+    expect(estimates).toHaveLength(0)
+    expect(sent.every((l) => l.args.gas === undefined)).toBe(true)
+  })
+
+  it('a BARE revert (no reason) of several records halves: a capped node can look like that', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (entries) => {
+        // A resolver running out of gas under the node's cap reverts EAS with empty data.
+        if (entries.length > 4) {
+          throw new ContractFunctionRevertedError({
+            abi: [],
+            functionName: 'multiAttest',
+            data: '0x',
+          })
+        }
+      },
+    })
+    await submitWriteTier1(plan, withCeiling(ctx))
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 4, 3, 2, 2])
+  })
+
+  it('a bare revert of ONE record is reported as the revert itself', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const revert = new ContractFunctionRevertedError({
+      abi: [],
+      functionName: 'multiAttest',
+      data: '0x',
+    })
+    const { ctx, sent } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (entries) => {
+        if (entries.some((e) => e.schema === SCHEMAS.mirror)) throw revert
+      },
+    })
+    const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    expect((err as WriteNotSentError).cause).toBe(revert)
+  })
+
+  it('counts the mirror URI cap in UTF-8 BYTES, not characters', async () => {
+    // 20 ASCII + 1,491 two-byte characters = 3,002 bytes in 1,511 characters.
+    const uri = `https://example.org/${'é'.repeat(1_491)}`
+    const plan = buildFileWriteGraph({
+      ...bytesInput,
+      mirrors: [{ uri, transportDefinition: TRANSPORT }],
+    })
+    const { ctx, sent } = makeMockChain({ gasOf: sepoliaLike })
+    const err = await submitWriteTier1(plan, {
+      ...withCeiling(ctx),
+      maxMirrorUriBytes: 3_000,
+    }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/3002-byte URI/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('without a ceiling notSentRefs is always empty (the layer goes whole)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const err = await submitWriteTier1(plan, makeMockChain({ revertOnCall: 2 }).ctx).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect((err as WriteNotSentError).notSentRefs).toEqual([])
+  })
+
+  it('an abort DURING the estimates stops the part before it is sent (second abort check)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const controller = new AbortController()
+    const { ctx, sent } = makeMockChain({
+      gasOf: sepoliaLike,
+      // Estimate 3 is layer 2's second (the 4-record half): abort while it runs.
+      estimateHook: (_entries, n) => {
+        if (n === 3) controller.abort(new Error('stop'))
+      },
+    })
+    const err = await submitWriteTier1(plan, {
+      ...withCeiling(ctx),
+      signal: controller.signal,
+    }).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    const w = err as WriteNotSentError
+    expect(w.failedRefs).toHaveLength(4)
+    expect(w.notSentRefs).toEqual(['prop:contentType', 'prop:contentHash', 'prop:size'])
+    expect(String((w.cause as Error).message)).toBe('stop')
+  })
+
+  it('estimates as the bound wallet account when the context names none', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const m = makeMockChain({ gasOf: sepoliaLike })
+    const { account: _drop, ...noAccount } = m.ctx
+    void _drop
+    await submitWriteTier1(plan, {
+      ...withCeiling(noAccount as SubmitContext),
+      walletClient: Object.assign(m.ctx.walletClient, { account: { address: ACCOUNT } }),
+    })
+    expect(m.estimateAccounts.length).toBeGreaterThan(0)
+    expect(new Set(m.estimateAccounts)).toEqual(new Set([ACCOUNT]))
+  })
+
+  it('refuses a MIRROR URI over maxMirrorUriBytes before layer 1 (S2)', async () => {
+    const long = `https://example.org/${'x'.repeat(3_000)}`
+    const plan = buildFileWriteGraph({
+      ...bytesInput,
+      mirrors: [{ uri: long, transportDefinition: TRANSPORT }],
+    })
+    const { ctx, sent, estimates } = makeMockChain({ gasOf: sepoliaLike })
+    const err = await submitWriteTier1(plan, {
+      ...withCeiling(ctx),
+      maxMirrorUriBytes: 3_000,
+    }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(
+      /mirror:0.*3020-byte URI, over this chain's 3000-byte limit/,
+    )
+    expect(sent).toHaveLength(0)
+    expect(estimates).toHaveLength(0)
+    // At the cap it passes.
+    const ok = buildFileWriteGraph({
+      ...bytesInput,
+      mirrors: [{ uri: long.slice(0, 3_000), transportDefinition: TRANSPORT }],
+    })
+    const m2 = makeMockChain({ gasOf: sepoliaLike })
+    await submitWriteTier1(ok, { ...withCeiling(m2.ctx), maxMirrorUriBytes: 3_000 })
+    expect(m2.sent.length).toBeGreaterThan(0)
+  })
+
+  it('an abort between parts of a layer ⇒ WriteNotSentError carrying part 1, the rest unsent', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const controller = new AbortController()
+    const { ctx, sent } = makeMockChain({ gasOf: sepoliaLike })
+    const err = await submitWriteTier1(plan, {
+      ...withCeiling(ctx),
+      signal: controller.signal,
+      onLayer: (e) => {
+        if (e.layer === 2) controller.abort(new Error('stop'))
+      },
+    }).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(2)
+    const w = err as WriteNotSentError
+    expect(w.layer).toBe(2)
+    expect(w.failedRefs).toEqual(['prop:contentType', 'prop:contentHash', 'prop:size'])
+    expect(w.landed.has('anchor:size')).toBe(true)
+    expect(String((w.cause as Error).message)).toBe('stop')
+  })
+
+  it('re-runs the chain guard AFTER estimating, immediately before the part is sent', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const m = makeMockChain({ gasOf: sepoliaLike })
+    const drift = Object.assign(new Error('wrong chain'), { code: 'WrongChain' })
+    const err = await submitWriteTier1(plan, {
+      ...withCeiling(m.ctx),
+      // The chain drifts while layer 2's estimates (7, then 4) are in flight.
+      assertChain: async () => {
+        if (m.estimates.length >= 3) throw drift
+      },
+    }).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(m.sent).toHaveLength(1)
+    const w = err as WriteNotSentError
+    expect(w.failedRefs).toEqual([
+      'mirror:0',
+      'anchor:contentType',
+      'anchor:contentHash',
+      'anchor:size',
+    ])
+    expect(w.notSentRefs).toEqual(['prop:contentType', 'prop:contentHash', 'prop:size'])
+    expect(w.cause).toBe(drift)
+  })
+
+  it('fires onLayer once per part, with the layer number repeated', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx } = makeMockChain({ gasOf: sepoliaLike })
+    const events: LayerResult[] = []
+    const result = await submitWriteTier1(plan, {
+      ...withCeiling(ctx),
+      onLayer: (e) => events.push(e),
+    })
+    expect(events.map((e) => e.layer)).toEqual([1, 2, 2, 3, 3])
+    expect(new Set(events.map((e) => e.txHash)).size).toBe(5)
+    expect(events.map((e) => e.minted.length)).toEqual([2, 4, 3, 2, 2])
+    expect(result.layers).toEqual(events)
+  })
+
+  it('an estimate revert explained by a just-claimed anchor slot rebinds and retries', async () => {
+    const SLOT = uid(0x6a12)
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateRace: {
+        call: 2,
+        slot: { name: 'contentType', forSchema: SCHEMAS.property, uid: SLOT },
+      },
+    })
+    const result = await submitWriteTier1(plan, withCeiling(ctx))
+    expect(result.reused.get(REF.keyAnchor('contentType'))).toBe(SLOT)
+    expect(result.revertedAttemptTxHashes).toEqual([]) // never broadcast
+    // L2 without the claimed anchor: MIRROR + 2 ANCHORs + 3 PROPERTYs = 12.3M, one tx.
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 6, 2, 2])
   })
 })

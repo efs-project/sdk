@@ -5,7 +5,7 @@
 ## The three load-bearing constraints (design around these)
 
 1. **History expires (EIP-4444).** Partial history expiry shipped July 2025; rolling ~1-year expiry is the roadmap. `eth_getLogs` over deep history is officially unreliable. **→ Reads are index-first.** Resolve via *current state* (`getAttestation(uid)`, SSTORE2 `eth_call`) and an indexer; never replay genesis logs at runtime. Live attestation/content reads are unaffected — only history is.
-2. **Calldata gets costly and capped.** EIP-7623 (live, Pectra) makes calldata-heavy writes ~2.5× pricier; EIP-7825 (live, Fusaka Dec 2025) caps a single tx at ~16.7M gas. **→ Writes chunk under the cap; "hash-on-chain, bytes-off-chain" is the default**, full on-chain bytes opt-in.
+2. **Calldata gets costly and capped.** EIP-7623 (live, Pectra) makes calldata-heavy writes ~2.5× pricier; EIP-7825 (live, Fusaka Dec 2025) caps a single tx at ~16.7M gas. **→ Writes chunk under the cap; "hash-on-chain, bytes-off-chain" is the default**, full on-chain bytes opt-in. Since Amsterdam (EIP-8037/8038) new state costs 5–7× more, so on Sepolia some write batches need a gas LIMIT above 2^24 (valid there; the excess pays for state). A per-chain gas policy splits those batches and caps the on-chain chunk ([ADR-0024](../adr/0024-split-writes-under-a-per-chain-gas-ceiling.md), proposed — held until wallets are checked).
 3. **A hash proves integrity, not availability.** Content addressing is tamper-evidence, not durability. **→ Pair a fast mirror with a permanent one; verify every fetched byte against `contentHash`.**
 
 ## 1. SDK engineering — ADOPT the wevm stack
@@ -91,7 +91,7 @@ The "what are we missing" sweep over attestation/registry/data standards — con
 | Item | Timeline | Why we care |
 |---|---|---|
 | **Rolling history expiry (EIP-4444)** | active, ~1yr rollout | **Highest risk** — index-first reads (constraint #1). |
-| **Glamsterdam** (ePBS, BALs, **EIP-7904 gas repricing**) | H1 2026 | Re-benchmark storage/write costs after it lands. |
+| **Glamsterdam** (ePBS, BALs, **EIP-7904 gas repricing**) | H1 2026 | Re-benchmark storage/write costs after it lands. Measured on Sepolia 2026-12-04 (EIP-8037/8038 state pricing): see ADR-0024 and its gas-policy table. |
 | **EIP-7745/7792 verifiable logs** | Draft, Glamsterdam | The trustless upgrade path for our index provider. |
 | **State expiry** | research, years out | The one item that could touch *live* attestation reads — standing watch. |
 | **ERC-7730 V2**, ERC-7572/7774/7895/7715 | Draft/moving | Adopt shapes now, treat wire formats as moving (SEAM). |

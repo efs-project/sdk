@@ -26,6 +26,8 @@ export {
   WriteNotSentError,
   WriteSendUnknownError,
   WriteUidsUnknownError,
+  GasCeilingExceeded,
+  GasEstimateFailed,
   type SubmitContext,
   type SubmitWalletClient,
   type SubmitPublicClient,
