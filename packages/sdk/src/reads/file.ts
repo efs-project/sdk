@@ -189,6 +189,36 @@ function toDataRef(dataUID: DataUID, chainId: number, resolvedBy: Address): Data
 }
 
 /**
+ * The winning placement at a file ANCHOR under the lens — step 2 of path
+ * resolution, shared by {@link resolvePlacement} (`locate`/`read`/`info`) and
+ * `fs.list` (which resolves each file entry's DATA the same way, so a listed
+ * `dataUID` is exactly what `locate(dir + '/' + name)` returns for a literal walk).
+ *
+ * `EFSFileView.getFilesAtPath(fileAnchorUID, attesters, DATA_SCHEMA_UID, …)` reads
+ * the active placement PIN's DATA per attester first-wins; one page of size = lens
+ * length is enough (at most one item per attester, the first live item IS the
+ * winner). Returns the winning `FileSystemItem` (`.uid` = DATA, `.attester` = the
+ * placement attester that won), or `undefined` when no lens attester placed DATA
+ * at the anchor. One `readContract` — callers issuing several concurrently
+ * (`Promise.all`) fold into a few aggregate calls on a multicall-batching client
+ * (viem splits a batch by calldata size).
+ */
+export async function readWinningPlacement(
+  ctx: ReadContext,
+  fileAnchorUID: Hex,
+  attesters: readonly Address[],
+): Promise<FileSystemItem | undefined> {
+  const { contracts, schemas } = ctx.deployment
+  const page = await read<{ items: readonly FileSystemItem[]; nextCursor: Hex }>(ctx.publicClient, {
+    address: contracts.fileView,
+    abi: fileViewAbi,
+    functionName: 'getFilesAtPath',
+    args: [fileAnchorUID, attesters, schemas.data, '0x', BigInt(attesters.length)],
+  })
+  return page.items.find((it) => it.hasData && it.uid !== ZERO_UID)
+}
+
+/**
  * Resolve a path to the active DATA placement under the lens, or `null` when the
  * file's anchor does not exist or no attester in the lens placed data there.
  *
@@ -247,17 +277,8 @@ export async function resolvePlacement(
   }
   if (fileAnchorUID === ZERO_UID) return null
 
-  // 2. Winning placement under the lens. One page of size = lens length is enough:
-  //    getFilesAtPath yields at most one item per attester and first-wins ordering
-  //    means the first item IS the winner.
-  const page = await read<{ items: readonly FileSystemItem[]; nextCursor: Hex }>(ctx.publicClient, {
-    address: contracts.fileView,
-    abi: fileViewAbi,
-    functionName: 'getFilesAtPath',
-    args: [fileAnchorUID, attesters, schemas.data, '0x', BigInt(attesters.length)],
-  })
-
-  const winner = page.items.find((it) => it.hasData && it.uid !== ZERO_UID)
+  // 2. Winning placement under the lens (shared with `fs.list`'s file entries).
+  const winner = await readWinningPlacement(ctx, fileAnchorUID, attesters)
   if (!winner) return null
 
   // The active placement PIN's attestation UID — provenance for `sourceUIDs.placement`
@@ -343,28 +364,61 @@ export async function readReservedProperty(
   key: 'contentType' | 'contentHash' | 'size' | 'name',
 ): Promise<ReservedProperty> {
   const { contracts, schemas } = ctx.deployment
+  return readReservedPropertyAt(
+    ctx.publicClient,
+    {
+      indexer: contracts.indexer,
+      edgeResolver: contracts.edgeResolver,
+      eas: contracts.eas,
+      propertySchema: schemas.property,
+    },
+    dataUID,
+    attester,
+    key,
+  )
+}
 
-  const keyAnchor = await read<Hex>(ctx.publicClient, {
-    address: contracts.indexer,
+/** The addresses + schema {@link readReservedPropertyAt} reads through. */
+export type ReservedPropertyAddresses = {
+  indexer: Address
+  edgeResolver: Address
+  eas: Address
+  propertySchema: Hex
+}
+
+/**
+ * {@link readReservedProperty} over a bare client + addresses — the SAME lookup,
+ * for callers that hold no {@link ReadContext} (the write-side readability gates
+ * in `writes/submit.ts`, which must ask exactly what the reader asks).
+ */
+export async function readReservedPropertyAt(
+  publicClient: ReadContext['publicClient'],
+  where: ReservedPropertyAddresses,
+  dataUID: Hex,
+  attester: Address,
+  key: 'contentType' | 'contentHash' | 'size' | 'name',
+): Promise<ReservedProperty> {
+  const keyAnchor = await read<Hex>(publicClient, {
+    address: where.indexer,
     abi: indexerAbi,
     functionName: 'resolveAnchor',
     // Key-anchor names are canonical (specs/02). Reserved keys encode to
     // themselves; callers that smuggle CUSTOM keys through this reader
     // (props.get) get them encoded here — the key-lookup choke point.
-    args: [dataUID, encodeName(key), schemas.property],
+    args: [dataUID, encodeName(key), where.propertySchema],
   })
   if (keyAnchor === ZERO_UID) return {}
 
-  const propertyUID = await read<Hex>(ctx.publicClient, {
-    address: contracts.edgeResolver,
+  const propertyUID = await read<Hex>(publicClient, {
+    address: where.edgeResolver,
     abi: edgeResolverAbi,
     functionName: 'getActivePinTarget',
-    args: [keyAnchor, attester, schemas.property],
+    args: [keyAnchor, attester, where.propertySchema],
   })
   if (propertyUID === ZERO_UID) return {}
 
-  const att = await read<{ data: Hex }>(ctx.publicClient, {
-    address: contracts.eas,
+  const att = await read<{ data: Hex }>(publicClient, {
+    address: where.eas,
     abi: easAbi,
     functionName: 'getAttestation',
     args: [propertyUID],

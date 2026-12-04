@@ -19,6 +19,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createEfsClient, fetchVerified, hashContent } from '../../packages/sdk/dist/index.js'
 import { startMockBee } from './mock-bee.mjs'
+import { redactRpc, rpcLabel } from './redact-rpc.mjs'
 
 // viem is the SDK's peer dependency, installed under packages/sdk (pnpm keeps the repo
 // root clean). Resolve it from there, so this script uses the SDK's own copy.
@@ -36,6 +37,15 @@ const value = (name) => {
 }
 const RPC = value('rpc')
 if (!RPC) usage('--rpc is required')
+// An RPC URL can carry an API key (path, query or userinfo): only its host is ever
+// printed or saved. viem errors print the whole URL, so a crash is redacted too.
+const RPC_HOST = rpcLabel(RPC)
+for (const event of ['uncaughtException', 'unhandledRejection']) {
+  process.on(event, (error) => {
+    console.error(redactRpc(error?.stack ?? error, RPC))
+    process.exit(1)
+  })
+}
 const TIERS = (value('tier') ?? 'ab').split('')
 const LIVE = flag('live')
 const MOCK_BEE = flag('mock-bee')
@@ -90,7 +100,7 @@ async function isLocalNode() {
 }
 const local = await isLocalNode()
 if (!local && !LIVE && !VERIFY_ONLY) {
-  usage(`${RPC} is not a local anvil/hardhat node; pass --live to write to it`)
+  usage(`${RPC_HOST} is not a local anvil/hardhat node; pass --live to write to it`)
 }
 if (LIVE && local) usage('--live targets a real chain, but this RPC is a local node')
 if (LIVE && MOCK_BEE)
@@ -180,7 +190,7 @@ async function gasSince(fromBlock) {
 
 const summary = {
   chainId,
-  rpc: local ? 'local' : RPC,
+  rpc: local ? 'local' : RPC_HOST,
   signer,
   root: ROOT,
   files: [],

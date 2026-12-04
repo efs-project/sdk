@@ -56,6 +56,8 @@ const TRANSPORTS_ROOT = uid(0x2b) // /transports — every TRANSPORT hangs under
 const CONTENT_HASH = hashContent(new Uint8Array([1, 2, 3])) // must MATCH the bytes
 const EXISTING_DATA = uid(0x400)
 const EXISTING_ANCHOR = uid(0xea00)
+const HASH_KEY = uid(0x4a51) // the contentHash key-anchor under EXISTING_DATA
+const HASH_PROP = uid(0x4a52) // the submitter's contentHash PROPERTY on EXISTING_DATA
 const ACCOUNT: Address = '0x00000000000000000000000000000000000acc01'
 
 const baseInput = {
@@ -148,6 +150,9 @@ interface MockChainOptions {
   hardlinkSchema?: Hex
   /** Override the submitter's mirror count on the hardlink target (default 1n). */
   hardlinkMirrorCount?: bigint
+  /** The submitter's `contentHash` value on the hardlink target (default the
+   * canonical hash; `null` = no binding at all). */
+  hardlinkContentHash?: string | null
   /** Override the schema the mock reports for EXISTING_ANCHOR (default ANCHOR). */
   anchorSchema?: Hex
   /** Override EXISTING_ANCHOR's slot parent (default PARENT). */
@@ -303,6 +308,17 @@ function makeMockChain(opts: MockChainOptions = {}) {
             ),
           }
         }
+        if (queried === HASH_PROP) {
+          // The submitter's contentHash PROPERTY on the hardlink target.
+          return {
+            uid: queried,
+            schema: SCHEMAS.property,
+            data: encodeAbiParameters(
+              [{ type: 'string' }],
+              [opts.hardlinkContentHash ?? CONTENT_HASH],
+            ),
+          }
+        }
         if (queried === EXISTING_ANCHOR) {
           return {
             uid: queried,
@@ -326,8 +342,24 @@ function makeMockChain(opts: MockChainOptions = {}) {
       if (args.functionName === 'getReferencingBySchemaAndAttester') {
         return (opts.hardlinkMirrorCount ?? 1n) > 0n ? [uid(0x3141)] : []
       }
+      // The readability proof's contentHash lookup on the hardlink target:
+      // key-anchor → the submitter's active binding → the PROPERTY.
+      if (args.functionName === 'getActivePinTarget') {
+        const [keyAnchor, attester] = (args.args ?? []) as [Hex, Address]
+        return keyAnchor === HASH_KEY && attester.toLowerCase() === ACCOUNT.toLowerCase()
+          ? HASH_PROP
+          : ZERO_UID
+      }
       if (args.functionName === 'resolveAnchor') {
-        const [, name, forSchema] = (args.args ?? []) as [Hex, string, Hex]
+        const [target, name, forSchema] = (args.args ?? []) as [Hex, string, Hex]
+        if (
+          target === EXISTING_DATA &&
+          name === 'contentHash' &&
+          forSchema === SCHEMAS.property &&
+          opts.hardlinkContentHash !== null
+        ) {
+          return HASH_KEY
+        }
         return claimed.find((c) => c.name === name && c.forSchema === forSchema)?.uid ?? ZERO_UID
       }
       throw new Error(`mock: unexpected readContract ${args.functionName}`)
@@ -352,6 +384,7 @@ function makeMockChain(opts: MockChainOptions = {}) {
     publicClient,
     easAddress: EAS,
     indexerAddress: '0x0000000000000000000000000000000000001dc5' as Address,
+    edgeResolverAddress: '0x000000000000000000000000000000000000ed6e' as Address,
     account: ACCOUNT,
   }
   return {
@@ -701,6 +734,63 @@ describe('submitWriteTier1 — hardlink plan', () => {
     expect((err as { code?: string }).code).toBe('InvalidArgument')
     expect(String((err as Error).message)).toMatch(/NO active mirror/)
     expect(String((err as Error).message)).toMatch(/efs\.mirrors\.add/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('REFUSES a mirrored DATA with NO contentHash by the submitter — default reads would throw MissingContentHash', async () => {
+    // A mirror alone is not enough: reads scope the contentHash to the placement
+    // attester, and readText/readBytes/readJson (verify on by default) throw
+    // MissingContentHash without one.
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    const { ctx, sent } = makeMockChain({ hardlinkContentHash: null })
+    const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/no `contentHash` attested by/)
+    expect(String((err as Error).message)).toMatch(/MissingContentHash/)
+    // The fix names BOTH steps.
+    expect(String((err as Error).message)).toMatch(/efs\.mirrors\.add/)
+    expect(String((err as Error).message)).toMatch(/efs\.props\.set\(.*'contentHash'/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('REFUSES a DATA whose submitter contentHash is MALFORMED — default reads would throw MalformedClaim', async () => {
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    const { ctx, sent } = makeMockChain({ hardlinkContentHash: 'not-a-hash' })
+    const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/MALFORMED `contentHash`/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('FAILS CLOSED on a hardlink submission without ctx.edgeResolverAddress (the contentHash read)', async () => {
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    const { ctx, sent } = makeMockChain()
+    const bare = { ...ctx, edgeResolverAddress: undefined } as SubmitContext
+    const err = await submitWriteTier1(plan, bare).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/edgeResolverAddress/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('FAILS CLOSED on a hardlink plan without the propertySchemaUID stamp', async () => {
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    const stripped = { ...plan, propertySchemaUID: undefined } as typeof plan
+    const { ctx, sent } = makeMockChain()
+    const err = await submitWriteTier1(stripped, ctx).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/propertySchemaUID stamp/)
     expect(sent).toHaveLength(0)
   })
 

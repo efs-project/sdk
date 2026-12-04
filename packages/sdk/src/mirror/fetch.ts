@@ -24,11 +24,13 @@ import { type ContentHash, type VerificationStatus, verifyContent } from '../con
 import type { TransportName } from '../types.js'
 import { type SsrfGuardOptions, checkSsrf } from './ssrf.js'
 import {
+  type GatewayCandidate,
   type ResolveOptions,
   type ResolvedTransport,
   TRANSPORT,
   resolveTransport,
   summarizeUri,
+  transportCandidates,
   transportKeyForScheme,
   uriScheme,
   validateSwarmGateways,
@@ -537,15 +539,17 @@ export async function fetchVerified(
       }
     }
 
-    // Expand to candidate URLs (may throw for web3:// - the clear seam).
-    let urls: URL[]
+    // Expand to candidate URLs, one per gateway (may throw for web3:// - the clear
+    // seam - or for a fault of the mirror itself). A gateway that cannot be built
+    // is a skipped candidate: it costs that gateway, never the other gateways.
+    let candidates: GatewayCandidate[]
     try {
-      urls = resolved.httpUrls(opts)
+      candidates = transportCandidates(resolved, opts)
     } catch (err) {
       attempts.push({ uri: safeUri, scheme: resolved.scheme, reason: errMsg(err) })
       continue
     }
-    if (urls.length === 0) {
+    if (candidates.length === 0) {
       attempts.push({
         uri: safeUri,
         scheme: resolved.scheme,
@@ -557,7 +561,17 @@ export async function fetchVerified(
       continue
     }
 
-    for (const url of urls) {
+    for (const candidate of candidates) {
+      const { url, label, base } = candidate
+      if (url === undefined) {
+        attempts.push({
+          uri: safeUri,
+          url: label,
+          scheme: resolved.scheme,
+          reason: candidate.error,
+        })
+        continue
+      }
       // Plaintext-HTTP guard for EVERY concrete URL — not just direct http:// mirrors
       // and redirects. An `http://` IPFS/Arweave gateway (opts.ipfsGateways/arweaveGateways)
       // resolves to a plaintext URL here, so enforce the same downgrade check before the
@@ -565,7 +579,7 @@ export async function fetchVerified(
       if (url.protocol === 'http:' && opts.allowInsecureHttp !== true) {
         attempts.push({
           uri: safeUri,
-          url: summarizeUri(url.href),
+          url: label,
           scheme: resolved.scheme,
           reason: 'plaintext http URL (set allowInsecureHttp to permit)',
         })
@@ -577,7 +591,7 @@ export async function fetchVerified(
       if (ssrf.blocked) {
         attempts.push({
           uri: safeUri,
-          url: summarizeUri(url.href),
+          url: label,
           scheme: resolved.scheme,
           reason: `SSRF-blocked host (${ssrf.reason})`,
         })
@@ -602,16 +616,19 @@ export async function fetchVerified(
             urlUsed: finalUrl,
             attempts,
           },
-          { uri: safeUri, url: summarizeUri(url.href), scheme: resolved.scheme },
+          { uri: safeUri, url: label, scheme: resolved.scheme },
         )
         if (settled) return settled
         // Mismatch: try the next gateway / mirror (the attempt is already logged).
       } catch (err) {
         attempts.push({
           uri: safeUri,
-          url: summarizeUri(url.href),
+          url: label,
           scheme: resolved.scheme,
-          reason: errMsg(err),
+          // A fetch implementation may quote the URL it was given, at any redirect
+          // hop, and a bad redirect Location is quoted too: keep the gateway's base
+          // path (possibly a secret) out of the reason.
+          reason: elideBasePath(errMsg(err), url, label, base),
         })
         // Sequential failover - try the next gateway / mirror.
       }
@@ -626,6 +643,24 @@ export async function fetchVerified(
   // (status `mismatch`) so forensic callers can inspect them; strict reads throw.
   if (firstMismatch) return firstMismatch
   throw new AllMirrorsFailedError(attempts)
+}
+
+/**
+ * Remove a gateway's base path from an error reason: the first-hop URL becomes its
+ * label, and the base path (as served and percent-decoded) becomes `/…` wherever else
+ * it appears, e.g. in a later hop's URL or a quoted redirect Location.
+ */
+function elideBasePath(reason: string, url: URL, label: string, base: string): string {
+  let out = reason.split(url.href).join(label)
+  if (base === '') return out
+  const forms = [base]
+  try {
+    forms.push(decodeURIComponent(base))
+  } catch {
+    // A malformed escape: the served form alone.
+  }
+  for (const form of forms.sort((a, b) => b.length - a.length)) out = out.split(form).join('/…')
+  return out
 }
 
 function errMsg(err: unknown): string {

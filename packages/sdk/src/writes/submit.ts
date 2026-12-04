@@ -76,7 +76,12 @@ import { buildMultiAttest } from '../eas/attest.js'
 import { SchemaEncoder } from '../eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../eas/schemas.js'
 import { EfsError, classifyError, isDefiniteSendRefusal } from '../errors.js'
-import { type MirrorScanClient, hasActiveMirror } from '../reads/mirror-scan.js'
+import type { MirrorScanClient } from '../reads/mirror-scan.js'
+import {
+  type ReadabilityAddresses,
+  readabilityGap,
+  readabilityGapHelp,
+} from '../reads/readability.js'
 import { type ResolvePublicClient, resolvePathToAnchor } from '../reads/resolve.js'
 import { SYSTEM_TAG_PATH } from '../types.js'
 import {
@@ -156,6 +161,12 @@ export interface SubmitContext {
    * through it; a hardlink submission without it fails CLOSED). Byte-write
    * plans never touch it. */
   readonly indexerAddress?: Address
+  /** The EdgeResolver address — REQUIRED alongside {@link indexerAddress} to submit
+   * HARDLINK and SYMLINK→DATA plans: the readability proof reads the submitter's
+   * active `contentHash` binding on the target through it (the default strict
+   * reads throw `MissingContentHash` without one). Absent ⇒ those plans fail
+   * CLOSED. Byte-write plans never touch it. */
+  readonly edgeResolverAddress?: Address
   /**
    * The signing account. viem's `writeContract` requires an `account` unless the
    * wallet client was created with one bound; forwarded verbatim when set.
@@ -471,39 +482,52 @@ async function assertHardlinkSelfAuthored(plan: FileWriteGraph, ctx: SubmitConte
   }
   // READABILITY proof (r3741235144): authorship + schema are not enough — a
   // self-authored bare DATA (e.g. minted via the raw EAS verbs) hardlinks
-  // "successfully" and then EVERY read fails AllMirrorsFailed, because the
-  // hardlink builder deliberately emits no retrieval metadata (the self-dedup
-  // contract presumes it exists). Require at least one ACTIVE mirror authored
-  // by the submitter on the target before broadcasting. The scan walks the raw
-  // referencing count in filtered physical windows (the reads/mirror-scan.ts
-  // boundary), stopping at the first active row.
-  const mirrorSchema = plan.mirrorSchemaUID
-  if (mirrorSchema === undefined) {
-    throw new EfsError(
-      'EFS write: this HARDLINK plan carries no mirrorSchemaUID stamp — rebuild it with buildFileWriteGraph (the gate must verify the target has retrieval metadata).',
-      { code: 'InvalidArgument' },
-    )
-  }
-  if (ctx.indexerAddress === undefined) {
-    throw new EfsError(
-      'EFS write: a HARDLINK plan requires ctx.indexerAddress (the EFSIndexer) — the gate must verify the target has an active mirror before placement.',
-      { code: 'InvalidArgument' },
-    )
-  }
-  // The SHARED readability predicate (reads/mirror-scan.ts) — a gate must ask
+  // "successfully" and then EVERY read fails, because the hardlink builder
+  // deliberately emits no retrieval metadata (the self-dedup contract presumes
+  // it exists). Require an ACTIVE mirror AND a well-formed contentHash, both
+  // authored by the submitter, before broadcasting — reads scope both to the
+  // placement attester, and the default strict reads need the hash too.
+  const where = readabilityWhere(plan, ctx, 'HARDLINK')
+  // The SHARED readability predicate (reads/readability.ts) — a gate must ask
   // exactly what the reader asks, over exactly the window the reader (and the
   // router) can see (r3742238093).
-  const mirrored = await hasActiveMirror(
-    ctx.publicClient as MirrorScanClient,
-    { indexer: ctx.indexerAddress, mirrorSchema },
-    dataUID,
-    submitter,
-  )
-  if (!mirrored) {
+  const gap = await readabilityGap(ctx.publicClient as MirrorScanClient, where, dataUID, submitter)
+  if (gap !== undefined) {
     throw new EfsError(
-      `EFS write: the hardlink target ${dataUID} has NO active mirror authored by ${submitter} — the placement would confirm but every read() fails AllMirrorsFailed (the hardlink builder emits no retrieval metadata; the self-dedup contract presumes yours already exists). Publish the bytes with fs.write first, or attest a mirror via efs.mirrors.add, then hardlink.`,
+      `EFS write: the hardlink placement would confirm but never be readable by default — ${readabilityGapHelp(gap, dataUID, submitter)}. (The hardlink builder emits no retrieval metadata; publish the bytes with fs.write first, which attests both.)`,
       { code: 'InvalidArgument' },
     )
+  }
+}
+
+/** The readability predicate's addresses for a stamped HARDLINK / SYMLINK plan.
+ * Fails CLOSED when a stamp or a context address is missing — the gate must be
+ * able to ask the reader's questions before anything broadcasts. */
+function readabilityWhere(
+  plan: FileWriteGraph,
+  ctx: SubmitContext,
+  kind: 'HARDLINK' | 'SYMLINK',
+): ReadabilityAddresses {
+  const mirrorSchema = plan.mirrorSchemaUID
+  const propertySchema = plan.propertySchemaUID
+  if (mirrorSchema === undefined || propertySchema === undefined) {
+    throw new EfsError(
+      `EFS write: this ${kind} plan carries no mirrorSchemaUID/propertySchemaUID stamp — rebuild it with the SDK builder (the gate must verify the target has an active mirror AND a contentHash).`,
+      { code: 'InvalidArgument' },
+    )
+  }
+  if (ctx.indexerAddress === undefined || ctx.edgeResolverAddress === undefined) {
+    throw new EfsError(
+      `EFS write: a ${kind} plan requires ctx.indexerAddress (the EFSIndexer) and ctx.edgeResolverAddress (the EdgeResolver) — the gate must verify the target has an active mirror AND a contentHash before placement.`,
+      { code: 'InvalidArgument' },
+    )
+  }
+  return {
+    indexer: ctx.indexerAddress,
+    edgeResolver: ctx.edgeResolverAddress,
+    eas: ctx.easAddress,
+    propertySchema,
+    mirrorSchema,
   }
 }
 
@@ -602,7 +626,7 @@ async function assertConcreteAnchorIsAnchor(
 }
 
 /** r3741562776: a SYMLINK plan pointing DIRECTLY at a DATA must prove the
- * submitting author holds an active mirror on it — path resolution reports the
+ * submitting author holds an active mirror AND a well-formed contentHash on it — path resolution reports the
  * symlink author as `resolvedBy` and reads scope retrieval metadata to that
  * address, so a foreign-metadata (or bare) DATA target yields a discoverable
  * path whose every read fails. Keyed on the builder's `symlinkTargetUID` stamp;
@@ -639,22 +663,11 @@ async function assertSymlinkTargetReadable(
   if (expected === undefined || att?.schema?.toLowerCase() !== expected.toLowerCase()) {
     return // not a DATA target — the walk carries the placement winner's metadata
   }
-  const mirrorSchema = plan.mirrorSchemaUID
-  if (mirrorSchema === undefined || ctx.indexerAddress === undefined) {
+  const where = readabilityWhere(plan, ctx, 'SYMLINK')
+  const gap = await readabilityGap(ctx.publicClient as MirrorScanClient, where, target, submitter)
+  if (gap !== undefined) {
     throw new EfsError(
-      "EFS write: a SYMLINK plan targeting DATA requires the mirrorSchemaUID stamp and ctx.indexerAddress — the readability gate must scan the author's active mirrors.",
-      { code: 'InvalidArgument' },
-    )
-  }
-  const mirrored = await hasActiveMirror(
-    ctx.publicClient as MirrorScanClient,
-    { indexer: ctx.indexerAddress, mirrorSchema },
-    target,
-    submitter,
-  )
-  if (!mirrored) {
-    throw new EfsError(
-      `EFS write: the symlink target ${target} is a DATA with NO active mirror authored by ${submitter} — the link would resolve but never be readable (resolvedBy is the symlink author). Attest a mirror via efs.mirrors.add first, or symlink to the file's ANCHOR instead.`,
+      `EFS write: the symlink target ${target} is a DATA the author cannot vouch for — the link would resolve but never be readable by default (resolvedBy is the symlink author): ${readabilityGapHelp(gap, target, submitter)}. Or symlink to the file's ANCHOR instead.`,
       { code: 'InvalidArgument' },
     )
   }
