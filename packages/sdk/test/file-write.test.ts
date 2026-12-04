@@ -1106,6 +1106,24 @@ describe('writeFileTier1 — error paths', () => {
     expect(String((err as Error).message)).toMatch(/ipfs/)
   })
 
+  it('a node failure while resolving a mirror transport surfaces as RpcError, not MissingTransport', async () => {
+    const { ctx } = makeCtx({ transports: { onchain: TRANSPORT_ONCHAIN } }) // ipfs → on-chain walk
+    const pc = ctx.publicClient as unknown as {
+      readContract(a: { functionName: string; args?: readonly unknown[] }): Promise<unknown>
+    }
+    const real = pc.readContract.bind(pc)
+    pc.readContract = async (a) => {
+      if (a.functionName === 'resolvePath' && (a.args as [Hex, string])[1] === 'ipfs') {
+        throw Object.assign(new Error('upstream connect error'), { code: -32603 })
+      }
+      return real(a)
+    }
+    const err = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+      mirrors: ['ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d'],
+    }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('RpcError')
+  })
+
   it('throws InvalidArgument for an explicitly empty mirrors list (no silent on-chain store)', async () => {
     // Supplying `mirrors` means the bytes already live off-chain; an empty list must be
     // a caller error, NOT a fall-through to on-chain auto-store (which would spend gas +

@@ -22,6 +22,7 @@ import type { EfsDeployment, EfsSchemaUIDs } from '../src/chain/deployments.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
+import { EfsError } from '../src/errors.js'
 import type { EdgeSubmitContext } from '../src/writes/edge-submit.js'
 import { EDGE_REF, buildMirrorPlan, validateMirrorUri } from '../src/writes/edge.js'
 import { makeMirrorsNs, resolveMirrorTransport } from '../src/writes/mirrors.js'
@@ -401,6 +402,36 @@ describe('resolveMirrorTransport', () => {
     )
     expect(out).toBe(SWARM_ANCHOR)
     expect(segments).toEqual(['transports', 'swarm'])
+  })
+
+  it('a node failure during the transport walk surfaces as itself, not MissingTransport', async () => {
+    const nodeDown = Object.assign(new Error('upstream connect error'), { code: -32603 })
+    const err = await resolveMirrorTransport(
+      makeReadClient((fn) => {
+        if (fn === 'rootAnchorUID') return uid(0x1)
+        throw nodeDown
+      }) as never,
+      deployment,
+      'ftp://nowhere',
+      undefined,
+    ).catch((e: unknown) => e)
+    expect((err as { code?: string }).code).not.toBe('MissingTransport')
+    expect((err as { code?: string }).code).toBe('RpcError')
+  })
+
+  it('a WrongChain from the guarded client surfaces as itself, not MissingTransport', async () => {
+    const wrong = new EfsError('wallet is on chain 1, deployment is 11155111', {
+      code: 'WrongChain',
+    })
+    const err = await resolveMirrorTransport(
+      makeReadClient(() => {
+        throw wrong
+      }) as never,
+      deployment,
+      'ftp://nowhere',
+      undefined,
+    ).catch((e: unknown) => e)
+    expect(err).toBe(wrong)
   })
 
   it('throws MissingTransport when neither the map nor the on-chain anchor resolves', async () => {

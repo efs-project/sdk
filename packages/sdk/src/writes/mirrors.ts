@@ -36,7 +36,11 @@ import { summarizeUri, transportAnchorSegment, transportKeyForScheme } from '../
 import { read } from '../reads/context.js'
 import type { ReadPublicClient } from '../reads/context.js'
 import { scanActiveMirrors } from '../reads/mirror-scan.js'
-import { type ResolvePublicClient, resolvePathToAnchor } from '../reads/resolve.js'
+import {
+  type ResolvePublicClient,
+  isMissingTransportAnchor,
+  resolvePathToAnchor,
+} from '../reads/resolve.js'
 import type { WriteReceipt } from '../types.js'
 import { type EdgeSubmitContext, submitEdgePlan } from './edge-submit.js'
 import { buildMirrorPlan, validateMirrorUri } from './edge.js'
@@ -141,6 +145,11 @@ export async function resolveMirrorTransport(
       `/transports/${segment}`,
     )
   } catch (cause) {
+    // Only an ABSENT anchor means "no transport". A node failure, a wrong chain or
+    // any other read error is not evidence the transport is missing — rethrow it
+    // typed (the path walk classifies through `read()`), so the caller sees the
+    // real cause instead of a misleading MissingTransport.
+    if (!isMissingTransportAnchor(cause)) throw cause
     throw new EfsError(
       `efs.mirrors.add: no transport definition for scheme '${scheme}'. Pass an explicit \`transport\` (the on-chain /transports/${segment} anchor UID), or use a deployment whose \`transports\` map records it (the deploy seeds these).`,
       { code: 'MissingTransport', cause },

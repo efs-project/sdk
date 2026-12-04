@@ -31,6 +31,7 @@ import {
   type ResolvePublicClient,
   type TagReadPublicClient,
   ZERO_UID,
+  isMissingTransportAnchor,
   planExistingAncestorVisibilityTags,
   resolveOrPlanParents,
   resolvePathToAnchor,
@@ -129,6 +130,8 @@ async function transportDefinitionFor(
       `/transports/${segment}`,
     )
   } catch (cause) {
+    // Only an absent anchor means "no transport"; rethrow node/chain failures typed.
+    if (!isMissingTransportAnchor(cause)) throw cause
     throw new EfsError(
       `EFS write: no transport definition for scheme '${key}'. Pass \`opts.transportDefinition\` (the on-chain /transports/${segment} anchor UID), or use a deployment whose \`transports\` map records it (the deploy seeds these).`,
       { code: 'MissingTransport', cause },
