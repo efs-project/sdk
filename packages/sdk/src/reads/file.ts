@@ -67,7 +67,12 @@ import {
   resolveHopCap,
   walkSymlinks,
 } from './redirects.js'
-import { ParentNotFoundError, resolveFilePathToAnchor, splitPathToCanonical } from './resolve.js'
+import {
+  ParentNotFoundError,
+  resolveFilePathToAnchor,
+  resolvePathToAnchor,
+  splitPathToCanonical,
+} from './resolve.js'
 
 /** The reserved PROPERTY keys the SDK reads as typed slots. Custom `fields` keys
  * fall through to the `properties` bag. */
@@ -429,7 +434,8 @@ export async function readReservedPropertyAt(
 
 /**
  * `efs.fs.info(path, opts?)` — flat metadata DTO at a path (sdk-read-surface). Always
- * returns a {@link FileInfo}; absence is `exists:false` (never `null`). Provenance
+ * returns a {@link FileInfo}; absence is `exists:false` (never `null`). A folder at the
+ * path is `exists:true, kind:'dir'` with no `ref`; a placed file is `kind:'file'`. Provenance
  * (`resolvedBy`/`verified`/`sourceUIDs`) is ALWAYS present and never projected away;
  * only the value payload (`contentType`/`size`/`name`/`properties`) is gated by
  * `fields`. With no `fields`, the reserved trio (`contentType`/`size`/`name`) is read.
@@ -442,9 +448,14 @@ export async function readReservedPropertyAt(
 export async function info(ctx: ReadContext, path: string, opts?: ReadOpts): Promise<FileInfo> {
   const placement = await resolvePlacement(ctx, path, opts)
   if (!placement) {
-    // Absent under the lens — a normal empty, not an error. Provenance still present.
+    // No file placed under the lens. A FOLDER at the path still exists: answering
+    // `exists:false` would report a true thing as absent (the folder `fs.list` lists).
+    // A folder has no DATA, so no ref, properties or placement provenance.
+    const folder = (await folderAnchorAt(ctx, path)) !== undefined
+    // Otherwise absent under the lens — a normal empty, not an error. Provenance still present.
     const absent: FileInfo = {
-      exists: false,
+      exists: folder,
+      ...(folder ? { kind: 'dir' as const } : {}),
       resolvedBy: '0x0000000000000000000000000000000000000000' as Address,
       verified: 'unchecked',
       trust: LIVE_TRUST, // the ABSENCE was determined against the live chain head too
@@ -509,6 +520,7 @@ export async function info(ctx: ReadContext, path: string, opts?: ReadOpts): Pro
   // honest status here is `unchecked`.
   const info: FileInfo = {
     exists: true,
+    kind: 'file',
     ref,
     resolvedBy,
     verified: 'unchecked',
@@ -531,14 +543,37 @@ export async function info(ctx: ReadContext, path: string, opts?: ReadOpts): Pro
 
 /**
  * `efs.fs.exists(path, opts?)` — cheap presence probe (sdk-read-surface). `true`
- * when something is placed at `path` under the lens, else `false`. Never throws
+ * when a file is placed at `path` under the lens or a folder is at `path` (the same
+ * answer as `info(path).exists`), else `false`. Never throws
  * except on a network/RPC error (a missing lens still throws `LensRequired`, since
  * that is a caller config error, not a network condition — but the resolution
  * itself never converts an empty placement into a throw).
  */
 export async function exists(ctx: ReadContext, path: string, opts?: ReadOpts): Promise<boolean> {
   const placement = await resolvePlacement(ctx, path, opts)
-  return placement !== null
+  return placement !== null || (await folderAnchorAt(ctx, path)) !== undefined
+}
+
+/**
+ * The folder anchor at `path`, or `undefined` when no folder is there — the same walk
+ * `fs.list` resolves a directory with (`resolvePathToAnchor`: the generic slot at every
+ * segment; `/` is the root folder). A generic anchor is a folder (EFSFileView's
+ * `isFolder`), so a path `fs.list` lists is a path `info`/`exists` report. Like
+ * `fs.list`, it does not follow symlinks and is not lens-scoped: folder anchors are
+ * shared, and the lens decides which entries a listing shows, not whether the folder
+ * is there. Only reached when no file is placed, so a file read costs nothing extra.
+ */
+async function folderAnchorAt(ctx: ReadContext, path: string): Promise<Hex | undefined> {
+  try {
+    return await resolvePathToAnchor(
+      ctx.publicClient as never,
+      ctx.deployment.contracts.indexer,
+      path,
+    )
+  } catch (err) {
+    if (err instanceof ParentNotFoundError) return undefined
+    throw err
+  }
 }
 
 /** Read a CUSTOM (non-reserved) PROPERTY key, scoped to the lens. Same lookup as

@@ -883,6 +883,10 @@ export type EfsFile = {
  */
 export type FileInfo = {
   exists: boolean
+  /** What is at the path, present whenever `exists` is true: `'file'` (a placed DATA;
+   * `ref` and the metadata are set) or `'dir'` (a folder, as `fs.list` lists it; no
+   * `ref`, properties or placement provenance). Absent when `exists` is false. */
+  kind?: 'file' | 'dir'
   contentType?: string
   size?: bigint
   name?: string
