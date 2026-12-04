@@ -12,6 +12,7 @@
  */
 
 import { createWalletClient, custom, encodeErrorResult } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import { sepolia } from 'viem/chains'
 import { easAbi } from '../../src/eas/abi.js'
 
@@ -209,3 +210,61 @@ export const MASKED_SEND_ERRORS: ReadonlyArray<
   ] as const,
   [`eth_sendTransaction answered ${code} directly`, { code, message }, undefined] as const,
 ])
+
+/** A throwaway key for the local-account (viem-signs) path; never funded or used on a chain. */
+const LOCAL_TEST_KEY = `0x${'11'.repeat(32)}` as const
+
+/**
+ * The error viem surfaces from `writeContract` for a LOCAL account (viem signs) when the
+ * node's `eth_estimateGas` throws `estimateErr` (or, with `estimateErr` undefined, the estimate
+ * succeeds and `eth_sendRawTransaction` throws `sendRawErr`). A local account only calls
+ * `eth_sendRawTransaction` after the estimate succeeds; `sends` counts raw sends.
+ */
+export async function viemLocalEstimateError(
+  estimateErr: WalletSendError | undefined,
+  sendRawErr?: WalletSendError,
+): Promise<{ err: unknown; sends: number }> {
+  let sends = 0
+  const provider = {
+    request: async ({ method }: { method: string }) => {
+      if (method === 'eth_chainId') return '0xaa36a7'
+      if (method === 'eth_getTransactionCount') return '0x1'
+      if (method === 'eth_maxPriorityFeePerGas') return '0x1'
+      if (method === 'eth_getBlockByNumber') {
+        return {
+          baseFeePerGas: '0x1',
+          number: '0x1',
+          timestamp: '0x1',
+          hash: `0x${'1'.repeat(64)}`,
+        }
+      }
+      if (method === 'eth_estimateGas') {
+        if (estimateErr !== undefined) throw rawProviderError(estimateErr)
+        return '0x5208'
+      }
+      if (method === 'eth_sendRawTransaction') {
+        sends += 1
+        if (sendRawErr !== undefined) throw rawProviderError(sendRawErr)
+        return `0x${'2'.repeat(64)}`
+      }
+      // eth_fillTransaction and anything else: unsupported, so viem fills locally.
+      throw Object.assign(new Error('method not found'), { code: -32601 })
+    },
+  }
+  const wallet = createWalletClient({
+    chain: sepolia,
+    account: privateKeyToAccount(LOCAL_TEST_KEY),
+    transport: custom(provider),
+  })
+  try {
+    await wallet.writeContract({
+      address: '0xC2679fBD37d54388Ce493F1DB75320D236e1815e',
+      abi: easAbi,
+      functionName: 'multiAttest',
+      args: [[]],
+    })
+  } catch (e) {
+    return { err: e, sends }
+  }
+  throw new Error('viemLocalEstimateError: writeContract did not throw')
+}
