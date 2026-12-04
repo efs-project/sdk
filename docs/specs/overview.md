@@ -20,7 +20,7 @@ Both speak the same model below; they differ only in environment (one runs in a 
 - A **PathRef** points at *whatever is active here now* (`/logo` → the newest). Use it for navigation.
 Picking a path where you meant a specific version is silent breakage when the data later changes — so the SDK keeps them as distinct types.
 
-**3. Writing a file is several attestations; the SDK batches them.** A single logical write (content + placement + metadata) is multiple on-chain attestations. The SDK groups them so the user signs **~2–3 times instead of ~8**, with no protocol change. (Why not 1: the pieces reference each other by ids only known after mining — see `planning/Designs/sdk-minimal-clicks.md`.)
+**3. Writing a file is several attestations; the SDK batches them.** A single logical write (content + placement + metadata) is multiple on-chain attestations. The SDK groups them so the user signs **~2–3 times instead of ~8**, with no protocol change. (Why not 1: the pieces reference each other by ids only known after mining — see `planning/Designs/sdk-minimal-clicks.md`.) On a chain with a **gas policy** (today only Sepolia, whose Amsterdam state pricing makes some batches exceed a 2^24 gas limit), each batch is estimated first and an over-limit batch is sent in parts — two more confirmations for a typical upload — and the on-chain store holds at most 9,400 bytes; other chains are unchanged ([ADR-0024](../adr/0024-split-writes-under-a-per-chain-gas-ceiling.md), proposed).
 
 **4. Your contract stays the author.** On-chain, the SDK is a library that *inlines into your contract*, so EFS records *your contract* as the attester — never a shared helper. This is load-bearing for lenses ([ADR-0003](../adr/0003-onchain-sdk-as-compile-in-source.md)).
 
