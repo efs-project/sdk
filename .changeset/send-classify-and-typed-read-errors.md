@@ -7,3 +7,5 @@ A wallet `-32603 Internal JSON-RPC error` with no revert data no longer classifi
 Path resolution now runs its contract reads through the shared `classifyError` funnel (ADR-0007): a node failure during `fs.locate`, `fs.exists`, `fs.info`, `fs.read`, `fs.readText` or `fs.list` throws a typed `EfsError` (e.g. `RpcError`) instead of a raw viem `ContractFunctionExecutionError`. `ParentNotFoundError` and the other typed results are unchanged.
 
 A read that hits a missing folder (`fs.list`, `fs.locate`, ...) now throws `ParentNotFoundError` with a read-appropriate message; only a write that passed `createParents: false` still gets the "omit it to create the missing folders" advice. `ParentNotFoundError` takes an optional fourth `{ createParentsOptOut }` argument for that.
+
+`efs.eas.attest` / `multiAttest` / `revoke` build and ABI-encode the call before sending. A request that fails there (a viem `AbiEncoding*` error, a `TypeError` in the builder) provably sent nothing, so it now throws an `InvalidArgument` `EfsError` (a definite refusal) instead of `EasSendUnknown` ("may still mine").

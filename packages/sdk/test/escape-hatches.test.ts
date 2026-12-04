@@ -16,9 +16,10 @@ import {
   custom,
   encodeAbiParameters,
 } from 'viem'
+import { sepolia } from 'viem/chains'
 import { describe, expect, it } from 'vitest'
 import { makeEasVerbs } from '../src/eas/verbs.js'
-import { EasSendUnknown } from '../src/errors.js'
+import { EasSendUnknown, isDefiniteSendRefusal } from '../src/errors.js'
 import {
   type Attestation,
   type DeploymentsMap,
@@ -436,6 +437,69 @@ describe('eas verbs send-outcome split (review r3741189816)', () => {
     expect((err as EasSendUnknown).op).toBe('revoke')
     expect(String((err as Error).message)).toMatch(/UNKNOWN and it may STILL MINE/)
     expect(String((err as Error).message)).toMatch(/AlreadyRevoked/)
+  })
+
+  it('a request that cannot be ABI-encoded is a definite refusal, never EasSendUnknown', async () => {
+    let sends = 0
+    const verbs = makeEasVerbs({
+      requireWallet: () => {},
+      easAddress: contracts.eas,
+      walletClient: {
+        async writeContract() {
+          sends += 1
+          return pad32(1)
+        },
+      },
+    } as never)
+    // A 2-byte "uid" cannot encode as bytes32 (viem AbiEncodingBytesSizeMismatchError).
+    const err = await verbs.revoke({ schema: pad32(0x102), uid: '0x1234' }).catch((e) => e)
+    expect(err).not.toBeInstanceOf(EasSendUnknown)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/nothing was sent/)
+    expect(isDefiniteSendRefusal(err)).toBe(true)
+    expect(sends).toBe(0)
+  })
+
+  it('a TypeError while building the request is a definite refusal, never EasSendUnknown', async () => {
+    let sends = 0
+    const verbs = makeEasVerbs({
+      requireWallet: () => {},
+      easAddress: contracts.eas,
+      walletClient: {
+        async writeContract() {
+          sends += 1
+          return pad32(1)
+        },
+      },
+    } as never)
+    // `data` missing: the builder throws a TypeError before anything is sent.
+    const err = await verbs
+      .multiAttest([{ schema: pad32(0x102) } as never])
+      .catch((e: unknown) => e)
+    expect(err).not.toBeInstanceOf(EasSendUnknown)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect((err as Error & { cause?: unknown }).cause).toBeInstanceOf(TypeError)
+    expect(sends).toBe(0)
+  })
+
+  it('through a real viem wallet: an encode failure sends nothing and is InvalidArgument', async () => {
+    const calls: string[] = []
+    const provider = {
+      request: async ({ method }: { method: string }) => {
+        calls.push(method)
+        if (method === 'eth_chainId') return '0xaa36a7'
+        throw Object.assign(new Error(`unexpected ${method}`), { code: 4200 })
+      },
+    }
+    const efs = createEfsClient({
+      provider: provider as never,
+      chain: sepolia,
+      account: '0x00000000000000000000000000000000000000aa',
+    })
+    const err = await efs.eas.revoke({ schema: pad32(0x102), uid: '0x1234' }).catch((e) => e)
+    expect(err).not.toBeInstanceOf(EasSendUnknown)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(calls).not.toContain('eth_sendTransaction')
   })
 
   it('a coded refusal stays the classified error (clean retry)', async () => {
