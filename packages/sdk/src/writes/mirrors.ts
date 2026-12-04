@@ -32,7 +32,12 @@
 import type { Address, Hex } from 'viem'
 import type { EfsDeployment } from '../chain/deployments.js'
 import { EfsError } from '../errors.js'
-import { summarizeUri, transportAnchorSegment, transportKeyForScheme } from '../mirror/transport.js'
+import {
+  summarizeUri,
+  transportAnchorSegment,
+  transportKeyForScheme,
+  uriScheme,
+} from '../mirror/transport.js'
 import { read } from '../reads/context.js'
 import type { ReadPublicClient } from '../reads/context.js'
 import { scanActiveMirrors } from '../reads/mirror-scan.js'
@@ -80,12 +85,6 @@ export interface MirrorRecord {
   attester: Address
 }
 
-/** Extract a URI's scheme (`ipfs` from `ipfs://Qm…`, `web3` from `web3://0x…`),
- * lowercased. `undefined` when the string has no `scheme:` prefix. */
-function schemeOf(uri: string): string | undefined {
-  return /^([a-z][a-z0-9+.-]*):/i.exec(uri)?.[1]?.toLowerCase()
-}
-
 /**
  * Resolve the `/transports/<scheme>` anchor UID for a mirror — the SAME resolution
  * `writes/file.ts` does for the inline web3:// mirror, generalized to any scheme and
@@ -122,7 +121,8 @@ export async function resolveMirrorTransport(
   // 1. Explicit UID — unambiguous; never consult the scheme.
   if (transport !== undefined) return transport
 
-  const scheme = schemeOf(uri)
+  // The reader's own parser (mirror/transport.ts): write and read agree on the scheme.
+  const scheme = uriScheme(uri)
   if (scheme === undefined) {
     throw new EfsError(
       `efs.mirrors.add: the URI '${summarizeUri(uri)}' has no 'scheme:' prefix, so the transport cannot be derived. Pass an explicit \`transport\` (the /transports/<scheme> anchor UID).`,

@@ -25,7 +25,12 @@ import type { EfsDeployment } from '../chain/deployments.js'
 import type { EfsGasPolicy } from '../chain/gas-policy.js'
 import { hashContent } from '../content/hash.js'
 import { EfsError, WalletRequired } from '../errors.js'
-import { TRANSPORT, transportAnchorSegment, transportKeyForScheme } from '../mirror/transport.js'
+import {
+  TRANSPORT,
+  transportAnchorSegment,
+  transportKeyForScheme,
+  uriScheme,
+} from '../mirror/transport.js'
 import { type CanonicalName, decodeName } from '../names/segment.js'
 import {
   ParentNotFoundError,
@@ -63,12 +68,6 @@ import {
 } from './submit.js'
 import type { SubmitterContext } from './submitter.js'
 import { type TransportGateClient, assertTransportAnchors } from './transport-gate.js'
-
-/** Extract the URI scheme (`ipfs` from `ipfs://Qm…`, `web3` from `web3://0x…`). */
-function schemeOf(uri: string): string {
-  const m = /^([a-z][a-z0-9+.-]*):/i.exec(uri)
-  return m?.[1] !== undefined ? m[1].toLowerCase() : ''
-}
 
 /**
  * Resolve the `/transports/<scheme>` anchor UID for a mirror's scheme: an explicit
@@ -110,7 +109,7 @@ async function transportDefinitionFor(
   const mapped = opts?.transportDefinition ?? deployment.transports?.[key]
   if (mapped !== undefined) return asTransportUid(mapped, key)
 
-  // Reject a schemeless URI (`schemeOf` returned '') BEFORE the on-chain fallback:
+  // Reject a schemeless URI (`uriScheme` found none, passed as '') BEFORE the on-chain fallback:
   // without a scheme the path walk below would resolve `/transports/` — the transport
   // ROOT — and bind an unfetchable mirror (or revert at the MIRROR layer after earlier
   // attestations have already landed). An explicit `opts.transportDefinition` still
@@ -219,7 +218,9 @@ export async function resolveMirrors(
           return {
             uri,
             transportDefinition: await transportDefinitionFor(
-              schemeOf(uri),
+              // The reader's own parser (mirror/transport.ts), so the write and the
+              // read can never disagree on a scheme. '' = schemeless (refused below).
+              uriScheme(uri) ?? '',
               deployment,
               opts,
               ctx.publicClient,
@@ -351,6 +352,45 @@ export interface FileWriteContext {
 }
 
 /**
+ * Refuse content that is not a `Uint8Array` with a typed `InvalidArgument`, before any
+ * other check. A plain-JS caller passing a string (or an ArrayBuffer, a Blob, an
+ * array of numbers) otherwise fails deep in hashing with a raw `TypeError`
+ * ("Cannot convert undefined to a BigInt"). The view-and-tag check (not `instanceof`) also
+ * accepts a `Uint8Array` from another realm (an iframe, a worker, jsdom), and a
+ * Node `Buffer`, which is a `Uint8Array`.
+ */
+export function assertContentBytes(
+  content: unknown,
+  verb = 'EFS write',
+): asserts content is Uint8Array {
+  // `ArrayBuffer.isView` reads the internal slot (works across realms) and refuses an
+  // object that only spoofs `Symbol.toStringTag`; the tag then picks Uint8Array out of
+  // the other views (a Uint8ClampedArray or a DataView is refused).
+  if (
+    ArrayBuffer.isView(content) &&
+    Object.prototype.toString.call(content) === '[object Uint8Array]'
+  ) {
+    return
+  }
+  // `string`, `undefined`, `null`, or the object's tag (`ArrayBuffer`, `Array`, `Blob`...).
+  const got =
+    content === null
+      ? 'null'
+      : typeof content === 'object'
+        ? Object.prototype.toString.call(content).slice(8, -1)
+        : typeof content
+  const hint =
+    typeof content === 'string'
+      ? ' For text, pass `new TextEncoder().encode(text)`.'
+      : Object.prototype.toString.call(content) === '[object ArrayBuffer]'
+        ? ' Wrap it: `new Uint8Array(buffer)`.'
+        : ''
+  throw new EfsError(`${verb}: content must be a Uint8Array, got ${got}.${hint}`, {
+    code: 'InvalidArgument',
+  })
+}
+
+/**
  * Execute a Tier-1 file write end to end. See the module doc for the pipeline.
  *
  * @throws {ParentNotFoundError} the parent folder does not exist and
@@ -367,6 +407,7 @@ export async function writeFileTier1(
   opts?: WriteOptions,
 ): Promise<WriteReceipt> {
   const { deployment } = ctx
+  assertContentBytes(content)
 
   // Cancellation: bail before any work if the caller already aborted.
   opts?.signal?.throwIfAborted()

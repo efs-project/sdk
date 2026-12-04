@@ -646,6 +646,11 @@ const DEFINITE_SEND_REFUSALS: ReadonlySet<string> = new Set([
   // real revert evidence — a bare `-32603` that viem dressed up as a revert
   // classifies as `RpcError` (see `internalErrorWithoutRevert`).
   'ContractReverted',
+  // An EAS `InvalidSchema` revert, classified to its own code by `fromRevert`:
+  // the same decoded-revert evidence as `ContractReverted` (it passes the same
+  // `internalErrorWithoutRevert` gate first). Its only other source is the
+  // pre-send `verifyDeployment` check (chain/deployments.ts), also never sent.
+  'SchemaMismatch',
   // Our OWN pre-send guards — the send never happened at all.
   'WrongChain',
   'InvalidArgument',
@@ -783,6 +788,37 @@ function internalErrorWithoutRevert(revert: ContractFunctionRevertedError): stri
 }
 
 /**
+ * Render a decoded custom error's arguments for a headline: `(0xabc…, 3)`. UIDs,
+ * addresses, numbers and booleans are what EFS/EAS errors carry, and they say which
+ * record failed. Hex prints only where the error's ABI declares `address` or `bytes32`;
+ * any other string or hex (a `bytes` or `string` argument, or any argument when the
+ * ABI item is missing) is shown only by its length: resolver errors can echo a caller's
+ * URI, and a URI can carry credentials (the full decoded args stay on `.cause`). Empty when there are no arguments; capped at 240 characters.
+ */
+function revertArgs(
+  args: readonly unknown[] | undefined,
+  inputs: readonly { type?: string }[] | undefined,
+): string {
+  if (args === undefined || args.length === 0) return ''
+  const one = (a: unknown, type: string | undefined): string => {
+    if (typeof a === 'bigint' || typeof a === 'number' || typeof a === 'boolean') return String(a)
+    if (typeof a === 'string') {
+      // Print a hex value only when the error's ABI DECLARES it an address or bytes32
+      // (UIDs, schemas, accounts). The value's width alone proves nothing: a `bytes` or
+      // `string` argument can be exactly 20 or 32 bytes of encoded text. No ABI type,
+      // no print: fail closed to a length.
+      if ((type === 'address' || type === 'bytes32') && /^0x[0-9a-fA-F]+$/.test(a)) return a
+      return /^0x(?:[0-9a-fA-F]{2})*$/.test(a)
+        ? `<bytes, ${(a.length - 2) / 2}>`
+        : `<string, ${a.length} chars>`
+    }
+    return '…'
+  }
+  const out = `(${args.map((a, k) => one(a, inputs?.[k]?.type)).join(', ')})`
+  return out.length > 240 ? `${out.slice(0, 239)}…)` : out
+}
+
+/**
  * Map a viem `ContractFunctionRevertedError` to a meaningful EfsError. viem has
  * already decoded the revert against the ABI passed at call time (and the SDK
  * always passes `easAbi`), exposing `.data` (custom error name + args) or
@@ -795,14 +831,18 @@ function fromRevert(revert: ContractFunctionRevertedError, original: unknown): E
   // EAS surfaces schema problems as `InvalidSchema`; map that to the existing
   // SchemaMismatch code so the typed-tree contract (ADR-0007) holds end to end.
   if (errorName === 'InvalidSchema' || /invalid schema/i.test(reason ?? '')) {
+    // Fixed text either way: a reason-text match may be arbitrary node/contract text, so
+    // it is not echoed (it stays on `.cause`).
+    const said =
+      errorName === 'InvalidSchema' ? 'InvalidSchema' : 'a reason naming an invalid schema'
     return new SchemaMismatchError(
-      'The on-chain EAS schema does not match what the SDK expected (revert: InvalidSchema).',
+      `The on-chain EAS schema does not match what the SDK expected (revert: ${said}).`,
       original,
     )
   }
 
   const headline = errorName
-    ? `Contract reverted with ${errorName}.`
+    ? `Contract reverted with ${errorName}${revertArgs(revert.data?.args, (revert.data?.abiItem as { inputs?: readonly { type?: string }[] } | undefined)?.inputs)}.`
     : reason
       ? `Contract reverted: ${reason}`
       : (revert.shortMessage ?? 'Contract reverted.')
