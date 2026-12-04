@@ -45,6 +45,7 @@ const ref = await efs.fs.locate('/logo.png', { lens: identity('jamescarnley.eth'
 
 // Metadata, presence, and listings:
 const meta = await efs.fs.info('/docs/readme.md', { lens: identity('jamescarnley.eth') })
+console.log(meta.exists, meta.kind) // a folder is { exists: true, kind: 'dir' }, with no `ref`
 const there = await efs.fs.exists('/docs/readme.md', { lens: identity('jamescarnley.eth') })
 for await (const entry of efs.fs.list('/docs', { lens: identity('jamescarnley.eth') })) {
   console.log(entry.kind, entry.name) // 'file' | 'dir'

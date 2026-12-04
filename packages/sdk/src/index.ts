@@ -253,14 +253,20 @@ export type EfsFsRead = {
    * nothing is placed under the lens (a normal absence). Renamed from `resolve`. */
   locate(path: string, opts?: ReadOpts): Promise<ReadResult | null>
   /** Flat metadata DTO (sdk-read-surface). Always returns a {@link FileInfo}; absence
-   * is `exists:false`. Provenance is always present and never projected away; `fields`
+   * is `exists:false`. A folder is `exists:true, kind:'dir'` (no `ref`); the folder
+   * check is NOT lens-scoped (anyone can create a folder anchor), and under
+   * `followRedirects` a link that leads to no placed file is `exists:false`. Provenance is always present and never projected away; `fields`
    * projects the value payload; `expand` opts into nested records. Generic over
    * `expand`: `expand:['attestations']` makes `.attestations` non-optional. */
   info<const E extends readonly ExpandToken[] = []>(
     path: string,
     opts?: ReadOpts<E>,
   ): Promise<Expanded<FileInfo, E>>
-  /** Cheap presence probe. Never throws except on network error (or `LensRequired`). */
+  /** Cheap presence probe: a placed file under the lens, or a folder
+   * (= `info(path).exists`). The folder half is NOT lens-scoped: anyone can create a
+   * folder anchor, so `true` does not mean there is a file to read; check
+   * `info(path).kind === 'file'` or use `locate`. Never throws except on network
+   * error (or `LensRequired`). */
   exists(path: string, opts?: ReadOpts): Promise<boolean>
   list(path: string, opts?: ListOptions): EfsList<DirEntry>
   /** The folder Overview (`README.md`) for `path`, resolved by exact path — never

@@ -883,6 +883,17 @@ export type EfsFile = {
  */
 export type FileInfo = {
   exists: boolean
+  /** What is at the path, present whenever `exists` is true: `'file'` (a DATA placed
+   * under the lens; `ref` and the metadata are set) or `'dir'` (a generic — folder —
+   * anchor at the path, the walk `fs.list(path)` resolves; no `ref`, properties or
+   * placement provenance). `'dir'` is not lens-scoped: it does not mean the parent's
+   * listing shows the folder under this lens (that needs a lens attester's contribution
+   * under it, and no whiteout). A legacy file anchor in the generic slot with no
+   * placement under the lens also reads as `'dir'`, as `fs.list` labels it. Absent when
+   * `exists` is false. Under `followRedirects`, a path whose walk met a link and
+   * found no placed file is `exists: false`, even where its literal anchor is a folder,
+   * and so is a link to a folder (`fs.list` does not follow links). */
+  kind?: 'file' | 'dir'
   contentType?: string
   size?: bigint
   name?: string
@@ -890,7 +901,8 @@ export type FileInfo = {
   properties?: Record<string, string>
   ref?: DataRef
   // provenance — ALWAYS present, never projected away:
-  /** The attester whose lens won placement. */
+  /** The attester whose lens won placement; the zero address when nothing is placed
+   * (absent, or a folder). */
   resolvedBy: Address
   /** Trust status of the winning placement/claim. (A REVOKED placement is not
    * a state here — lens-scoped views are active-only, so it reads as absence:

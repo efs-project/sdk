@@ -67,7 +67,12 @@ import {
   resolveHopCap,
   walkSymlinks,
 } from './redirects.js'
-import { ParentNotFoundError, resolveFilePathToAnchor, splitPathToCanonical } from './resolve.js'
+import {
+  ParentNotFoundError,
+  resolveFilePathToAnchor,
+  resolvePathToAnchor,
+  splitPathToCanonical,
+} from './resolve.js'
 
 /** The reserved PROPERTY keys the SDK reads as typed slots. Custom `fields` keys
  * fall through to the `properties` bag. */
@@ -119,12 +124,12 @@ async function resolveFilePathWithSymlinks(
 ): Promise<
   | { kind: 'anchor'; anchorUID: Hex; via: readonly RedirectRecord[] }
   | { kind: 'data'; dataUID: Hex; via: readonly RedirectRecord[] }
-  | { kind: 'not-found' }
+  | { kind: 'not-found'; followed: boolean }
   | { kind: 'status'; status: RedirectWalkStatus; at: Hex; via: readonly RedirectRecord[] }
 > {
   const { contracts, schemas } = ctx.deployment
   const segments = splitPathToCanonical(path)
-  if (segments.length === 0) return { kind: 'not-found' } // the root is a folder, never a file
+  if (segments.length === 0) return { kind: 'not-found', followed: false } // the root is a folder, never a file
 
   const root = await read<Hex>(ctx.publicClient, {
     address: contracts.indexer,
@@ -157,7 +162,7 @@ async function resolveFilePathWithSymlinks(
         args: [parent, seg],
       })
     }
-    if (child === ZERO_UID) return { kind: 'not-found' }
+    if (child === ZERO_UID) return { kind: 'not-found', followed: via.length > 0 }
 
     // Landed on an anchor: follow its symlink chain in the SAME lens scope.
     // The budget is PER LANDED ANCHOR (specs/09 §8: the reference algorithm
@@ -176,7 +181,9 @@ async function resolveFilePathWithSymlinks(
     if (walk.isData) {
       // Vector 1: the symlink resolved to a DATA. At the leaf that DATA is the
       // file; mid-path a DATA has no children ⇒ not-found.
-      return isLeaf ? { kind: 'data', dataUID: walk.uid, via } : { kind: 'not-found' }
+      return isLeaf
+        ? { kind: 'data', dataUID: walk.uid, via }
+        : { kind: 'not-found', followed: true }
     }
     parent = walk.uid
   }
@@ -229,6 +236,23 @@ export async function resolvePlacement(
   path: string,
   opts: ReadOpts | undefined,
 ): Promise<ResolvedPlacement | null> {
+  const r = await resolvePlacementOrLink(ctx, path, opts)
+  return r === VIA_LINK_ABSENT ? null : r
+}
+
+/** A `followRedirects` walk that met a link (followed it, or found it broken) and
+ * found no placed file: a broken link (Dangling, CycleStopped, DepthExceeded), a link to an anchor
+ * where nothing is placed under the lens, or a link to a DATA partway along the path.
+ * `info`/`exists` report it as absent. They must not probe the path's literal anchors
+ * as a folder: once a link is followed, the literal path is not what was resolved.
+ * The same holds for a link to a folder (`fs.list` does not follow links either). */
+const VIA_LINK_ABSENT = Symbol('via-link-absent')
+
+async function resolvePlacementOrLink(
+  ctx: ReadContext,
+  path: string,
+  opts: ReadOpts | undefined,
+): Promise<ResolvedPlacement | null | typeof VIA_LINK_ABSENT> {
   const attesters = await resolveAttesters(ctx, opts)
   const { contracts, schemas } = ctx.deployment
 
@@ -247,7 +271,8 @@ export async function resolvePlacement(
   let via: readonly RedirectRecord[] | undefined
   if (cap > 0) {
     const r = await resolveFilePathWithSymlinks(ctx, path, attesters, cap)
-    if (r.kind === 'not-found' || r.kind === 'status') return null
+    if (r.kind === 'not-found') return r.followed ? VIA_LINK_ABSENT : null
+    if (r.kind === 'status') return VIA_LINK_ABSENT
     if (r.kind === 'data') {
       // Vector 1: symlink → DATA. That DATA is the resolved file; there is no
       // placement PIN. The voucher (resolvedBy) is the LAST symlink's attester,
@@ -279,7 +304,7 @@ export async function resolvePlacement(
 
   // 2. Winning placement under the lens (shared with `fs.list`'s file entries).
   const winner = await readWinningPlacement(ctx, fileAnchorUID, attesters)
-  if (!winner) return null
+  if (!winner) return via !== undefined ? VIA_LINK_ABSENT : null
 
   // The active placement PIN's attestation UID — provenance for `sourceUIDs.placement`
   // and the record `info`/`expand:['attestations']` hydrates for the placement. The
@@ -429,7 +454,8 @@ export async function readReservedPropertyAt(
 
 /**
  * `efs.fs.info(path, opts?)` — flat metadata DTO at a path (sdk-read-surface). Always
- * returns a {@link FileInfo}; absence is `exists:false` (never `null`). Provenance
+ * returns a {@link FileInfo}; absence is `exists:false` (never `null`). A folder at the
+ * path is `exists:true, kind:'dir'` with no `ref`; a placed file is `kind:'file'`. Provenance
  * (`resolvedBy`/`verified`/`sourceUIDs`) is ALWAYS present and never projected away;
  * only the value payload (`contentType`/`size`/`name`/`properties`) is gated by
  * `fields`. With no `fields`, the reserved trio (`contentType`/`size`/`name`) is read.
@@ -440,11 +466,18 @@ export async function readReservedPropertyAt(
  * makes `.attestations` non-optional (sdk-read-surface §Type narrowing).
  */
 export async function info(ctx: ReadContext, path: string, opts?: ReadOpts): Promise<FileInfo> {
-  const placement = await resolvePlacement(ctx, path, opts)
+  const resolved = await resolvePlacementOrLink(ctx, path, opts)
+  const placement = resolved === VIA_LINK_ABSENT ? null : resolved
   if (!placement) {
-    // Absent under the lens — a normal empty, not an error. Provenance still present.
+    // No file placed under the lens. A FOLDER at the path still exists: answering
+    // `exists:false` would report a true thing as absent (the folder `fs.list` lists).
+    // A folder has no DATA, so no ref, properties or placement provenance. A broken
+    // link (followRedirects) is absent: its literal anchor is the link, not a folder.
+    const folder = resolved !== VIA_LINK_ABSENT && (await folderAnchorAt(ctx, path)) !== undefined
+    // Otherwise absent under the lens — a normal empty, not an error. Provenance still present.
     const absent: FileInfo = {
-      exists: false,
+      exists: folder,
+      ...(folder ? { kind: 'dir' as const } : {}),
       resolvedBy: '0x0000000000000000000000000000000000000000' as Address,
       verified: 'unchecked',
       trust: LIVE_TRUST, // the ABSENCE was determined against the live chain head too
@@ -509,6 +542,7 @@ export async function info(ctx: ReadContext, path: string, opts?: ReadOpts): Pro
   // honest status here is `unchecked`.
   const info: FileInfo = {
     exists: true,
+    kind: 'file',
     ref,
     resolvedBy,
     verified: 'unchecked',
@@ -531,14 +565,42 @@ export async function info(ctx: ReadContext, path: string, opts?: ReadOpts): Pro
 
 /**
  * `efs.fs.exists(path, opts?)` — cheap presence probe (sdk-read-surface). `true`
- * when something is placed at `path` under the lens, else `false`. Never throws
+ * when a file is placed at `path` under the lens or a folder is at `path` (the same
+ * answer as `info(path).exists`), else `false`. The folder half is not lens-scoped
+ * (see {@link folderAnchorAt}), and is skipped when `followRedirects` followed a link. Never throws
  * except on a network/RPC error (a missing lens still throws `LensRequired`, since
  * that is a caller config error, not a network condition — but the resolution
  * itself never converts an empty placement into a throw).
  */
 export async function exists(ctx: ReadContext, path: string, opts?: ReadOpts): Promise<boolean> {
-  const placement = await resolvePlacement(ctx, path, opts)
-  return placement !== null
+  const resolved = await resolvePlacementOrLink(ctx, path, opts)
+  if (resolved === VIA_LINK_ABSENT) return false
+  return resolved !== null || (await folderAnchorAt(ctx, path)) !== undefined
+}
+
+/**
+ * The folder anchor at `path`, or `undefined` when no folder is there — the same walk
+ * `fs.list` resolves a directory with (`resolvePathToAnchor`: the generic slot at every
+ * segment; `/` is the root folder). A generic anchor is a folder (EFSFileView's
+ * `isFolder`), so a path `fs.list` lists is a path `info`/`exists` report. Like
+ * `fs.list(path)`, it does not follow symlinks and is NOT lens-scoped: it answers "a
+ * folder anchor is at this path", which anyone can create. It does not say the folder
+ * is visible under the lens — the PARENT's listing shows a child folder only where a
+ * lens attester contributed under it, and drops one a lens whited out (ADR-0055); this
+ * answer reflects neither. Only reached when no file is placed, so a file read costs
+ * nothing extra.
+ */
+async function folderAnchorAt(ctx: ReadContext, path: string): Promise<Hex | undefined> {
+  try {
+    return await resolvePathToAnchor(
+      ctx.publicClient as never,
+      ctx.deployment.contracts.indexer,
+      path,
+    )
+  } catch (err) {
+    if (err instanceof ParentNotFoundError) return undefined
+    throw err
+  }
 }
 
 /** Read a CUSTOM (non-reserved) PROPERTY key, scoped to the lens. Same lookup as
