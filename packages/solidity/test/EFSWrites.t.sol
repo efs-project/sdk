@@ -116,6 +116,7 @@ contract EFSWritesTest is Test {
     function setUp() public {
         consumer = new WritesConsumerMock(IEAS(address(eas = new MockEAS())));
         indexer = new MockIndexer();
+        eas.setPinSchema(schemas.pin);
         // place()'s self-authorship gate reads the DATA's attester — the shared
         // fixture DATA is "authored by" the consumer (the inlined attester).
         eas.seedAuthor(DATA_UID, address(consumer));
@@ -132,7 +133,12 @@ contract EFSWritesTest is Test {
 
     /// @dev Bind `value` as `who`'s `contentHash` on `data` (key-anchor + binding PIN).
     function _seedHash(bytes32 data, address who, string memory value) internal {
-        eas.seedBinding(indexer.resolveAnchor(data, "contentHash", schemas.property), who, value);
+        eas.seedBinding(
+            indexer.resolveAnchor(data, "contentHash", schemas.property),
+            who,
+            schemas.property,
+            value
+        );
     }
 
     /// @dev The placement readability proof's two halves: an active mirror AND a canonical
@@ -589,8 +595,7 @@ contract EFSWritesTest is Test {
         consumer.place(IEFSIndexerWrite(address(indexer)), schemas, a, d);
     }
 
-    /// @notice The author's hash does not count for a different placer — but place() requires
-    ///         placer == author, so the only relevant binding is the consumer's own.
+    /// @notice A non-canonical (uppercase-hex) hash bound by the placer: MalformedContentHash.
     function test_Place_RevertsOnMalformedContentHash() public {
         bytes32 d = _mirroredData("MIRROR_BAD_HASH", address(consumer));
         bytes32 a = _fileAnchor("A_BAD_HASH");
@@ -681,7 +686,16 @@ contract EFSWritesTest is Test {
         _seedHash(authorSilent, address(consumer), HASH);
         _symlinkTo(authorSilent);
 
-        assertEq(indexer.indexedCount(), 3, "all three symlinks attested + indexed");
+        // A non-canonical author claim is skipped, not compared (the voucher's own hash is
+        // what reads use; see {EFSLib.ContradictoryContentHash}).
+        bytes32 authorOdd = _mirroredData("SYMLINK_AUTHOR_NONCANONICAL", address(0xBEEF));
+        _seedHash(
+            authorOdd, address(0xBEEF), "bciqj7bwqqgcczr6zmkrp5kqmkwwqcwr36t3rmlbyilgnlwfqwdyaucaq"
+        );
+        _seedHash(authorOdd, address(consumer), HASH);
+        _symlinkTo(authorOdd);
+
+        assertEq(indexer.indexedCount(), 4, "all four symlinks attested + indexed");
     }
 
     /// @notice A symlink at a DATA the author mirrors passes; ANCHOR targets skip the gate.

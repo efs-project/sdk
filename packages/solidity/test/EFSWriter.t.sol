@@ -78,32 +78,46 @@ contract MockEAS is IEAS {
     // ── Unused IEAS surface — revert if ever hit ──────────────────────────────────────────────
     /// @dev The placement helpers' `contentHash` proof finds the EdgeResolver as the PIN
     ///      schema's resolver in the schema registry. This mock plays all three roles: EAS,
-    ///      the registry (every schema's resolver is this contract) and the EdgeResolver's
-    ///      `getActivePinTarget` (seeded with {seedBinding}).
+    ///      the registry and the EdgeResolver's `getActivePinTarget` (seeded with
+    ///      {seedBinding}). Only the schema set with {setPinSchema} has this contract as its
+    ///      resolver; any other UID has none, so a lookup under the wrong schema reverts.
     function getSchemaRegistry() external view returns (ISchemaRegistry) {
         return ISchemaRegistry(address(this));
     }
 
-    function getSchema(bytes32 uid) external view returns (SchemaRecord memory r) {
-        r.uid = uid;
-        r.resolver = ISchemaResolver(address(this));
+    bytes32 public pinSchema;
+
+    function setPinSchema(bytes32 uid) external {
+        pinSchema = uid;
     }
 
-    mapping(bytes32 => mapping(address => bytes32)) public binding;
+    function getSchema(bytes32 uid) external view returns (SchemaRecord memory r) {
+        r.uid = uid;
+        if (uid == pinSchema && uid != bytes32(0)) r.resolver = ISchemaResolver(address(this));
+    }
 
-    /// @dev Bind `value` as `attester`'s PROPERTY under `keyAnchor` (a binding PIN).
-    function seedBinding(bytes32 keyAnchor, address attester, string memory value) external {
+    /// @dev keyAnchor => attester => target schema => PROPERTY UID (the binding PIN's target).
+    mapping(bytes32 => mapping(address => mapping(bytes32 => bytes32))) public binding;
+
+    /// @dev Bind `value` as `attester`'s PROPERTY under `keyAnchor` (a binding PIN whose
+    ///      target schema is `propertySchema`).
+    function seedBinding(
+        bytes32 keyAnchor,
+        address attester,
+        bytes32 propertySchema,
+        string memory value
+    ) external {
         bytes32 propertyUID = keccak256(abi.encode("PROPERTY_OF", keyAnchor, attester, value));
-        binding[keyAnchor][attester] = propertyUID;
+        binding[keyAnchor][attester][propertySchema] = propertyUID;
         seededData[propertyUID] = abi.encode(value);
     }
 
-    function getActivePinTarget(bytes32 definition, address attester, bytes32)
+    function getActivePinTarget(bytes32 definition, address attester, bytes32 targetSchema)
         external
         view
         returns (bytes32)
     {
-        return binding[definition][attester];
+        return binding[definition][attester][targetSchema];
     }
 
     function attestByDelegation(DelegatedAttestationRequest calldata)
@@ -284,13 +298,22 @@ contract MockIndexer {
         }
     }
 
-    /// @dev Every key-anchor "exists": a deterministic UID per (parent, name, bucket), so a
-    ///      test binds a value with `eas.seedBinding(indexer.resolveAnchor(...), …)`.
+    /// @dev Key anchors under these parents do not exist (`resolveAnchor` returns 0), as on
+    ///      a DATA nobody ever set a property on.
+    mapping(bytes32 => bool) public noKeyAnchors;
+
+    function dropKeyAnchors(bytes32 parentUID) external {
+        noKeyAnchors[parentUID] = true;
+    }
+
+    /// @dev A deterministic key-anchor UID per (parent, name, bucket), so a test binds a value
+    ///      with `eas.seedBinding(indexer.resolveAnchor(...), …)`; 0 under a dropped parent.
     function resolveAnchor(bytes32 parentUID, string calldata name, bytes32 schema)
         external
-        pure
+        view
         returns (bytes32)
     {
+        if (noKeyAnchors[parentUID]) return bytes32(0);
         return keccak256(abi.encode("KEY_ANCHOR", parentUID, name, schema));
     }
 
@@ -370,6 +393,7 @@ contract EFSWriterTest is Test {
     function setUp() public {
         consumer = new ConsumerMock(IEAS(address(eas = new MockEAS())));
         indexer = new MockIndexer();
+        eas.setPinSchema(schemas.pin);
     }
 
     // Recompute the mock's deterministic UID for the i-th attest call.
@@ -382,7 +406,12 @@ contract EFSWriterTest is Test {
 
     /// @dev Bind `value` as `who`'s `contentHash` on `data` (key-anchor + binding PIN).
     function _seedHash(bytes32 data, address who, string memory value) internal {
-        eas.seedBinding(indexer.resolveAnchor(data, "contentHash", schemas.property), who, value);
+        eas.seedBinding(
+            indexer.resolveAnchor(data, "contentHash", schemas.property),
+            who,
+            schemas.property,
+            value
+        );
     }
 
     /// @dev The placement readability proof's two halves: an active mirror AND a canonical
@@ -937,6 +966,56 @@ contract EFSWriterTest is Test {
         vm.prank(ALICE);
         vm.expectRevert(
             abi.encodeWithSelector(EFSLib.MissingContentHash.selector, d, address(consumer))
+        );
+        consumer.placeExisting(IEFSIndexerWrite(address(indexer)), schemas, d, PARENT, "x.txt");
+    }
+
+    /// @notice No `contentHash` key anchor under the DATA at all (nobody ever set a property
+    ///         on it) is the commonest real-world miss: MissingContentHash, not a bare revert.
+    function test_PlaceExisting_RevertsOnAbsentKeyAnchor() public {
+        bytes32 d = keccak256("MIRRORED_NO_KEY_ANCHOR_W");
+        eas.seedAuthor(d, address(consumer));
+        eas.seedSchema(d, schemas.data);
+        indexer.seedActiveMirrors(d, 1);
+        indexer.dropKeyAnchors(d);
+        vm.prank(ALICE);
+        vm.expectRevert(
+            abi.encodeWithSelector(EFSLib.MissingContentHash.selector, d, address(consumer))
+        );
+        consumer.placeExisting(IEFSIndexerWrite(address(indexer)), schemas, d, PARENT, "x.txt");
+    }
+
+    /// @notice A hash bound under a schema other than PROPERTY is not the reader's binding:
+    ///         the lookup is keyed on `schemas.property`, so it counts as missing.
+    function test_PlaceExisting_IgnoresBindingUnderOtherSchema() public {
+        bytes32 d = keccak256("MIRRORED_WRONG_BUCKET_W");
+        eas.seedAuthor(d, address(consumer));
+        eas.seedSchema(d, schemas.data);
+        indexer.seedActiveMirrors(d, 1);
+        eas.seedBinding(
+            indexer.resolveAnchor(d, "contentHash", schemas.property),
+            address(consumer),
+            schemas.data,
+            HASH
+        );
+        vm.prank(ALICE);
+        vm.expectRevert(
+            abi.encodeWithSelector(EFSLib.MissingContentHash.selector, d, address(consumer))
+        );
+        consumer.placeExisting(IEFSIndexerWrite(address(indexer)), schemas, d, PARENT, "x.txt");
+    }
+
+    /// @notice placeExisting refuses a non-canonical hash (base32 here) like place() does.
+    function test_PlaceExisting_RevertsOnMalformedContentHash() public {
+        bytes32 d = keccak256("MIRRORED_BAD_HASH_W");
+        eas.seedAuthor(d, address(consumer));
+        eas.seedSchema(d, schemas.data);
+        indexer.seedActiveMirrors(d, 1);
+        string memory b32 = "bciqj7bwqqgcczr6zmkrp5kqmkwwqcwr36t3rmlbyilgnlwfqwdyaucaq";
+        _seedHash(d, address(consumer), b32);
+        vm.prank(ALICE);
+        vm.expectRevert(
+            abi.encodeWithSelector(EFSLib.MalformedContentHash.selector, d, address(consumer), b32)
         );
         consumer.placeExisting(IEFSIndexerWrite(address(indexer)), schemas, d, PARENT, "x.txt");
     }

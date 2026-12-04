@@ -148,7 +148,10 @@ library EFSLib {
     ///         function, different digest. At most one can match the bytes, so a strict read
     ///         under one of them throws `ContentHashMismatch`. Only checked when the placer is
     ///         not the author ({setRedirect}; {place} and {placeExisting} require placer ==
-    ///         author) and both claims are canonical.
+    ///         author) and both claims are canonical. A non-canonical AUTHOR claim is skipped,
+    ///         not compared, so this check is looser than the TypeScript gate on that side
+    ///         (which decodes other multibase spellings). That is safe: reads under the
+    ///         symlink use the voucher's own hash, which {MalformedContentHash} keeps canonical.
     error ContradictoryContentHash(bytes32 dataUID, address voucher, address author);
 
     /// @notice The placement DEFINITION is not an ANCHOR attestation. EdgeResolver accepts
