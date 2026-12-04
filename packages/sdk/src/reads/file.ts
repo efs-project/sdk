@@ -200,7 +200,8 @@ function toDataRef(dataUID: DataUID, chainId: number, resolvedBy: Address): Data
  * winner). Returns the winning `FileSystemItem` (`.uid` = DATA, `.attester` = the
  * placement attester that won), or `undefined` when no lens attester placed DATA
  * at the anchor. One `readContract` — callers issuing several concurrently
- * (`Promise.all`) fold into one aggregate call on a multicall-batching client.
+ * (`Promise.all`) fold into a few aggregate calls on a multicall-batching client
+ * (viem splits a batch by calldata size).
  */
 export async function readWinningPlacement(
   ctx: ReadContext,

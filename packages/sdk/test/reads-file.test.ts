@@ -27,7 +27,7 @@
  *     LensRequired only when even the SystemAccount is unavailable.
  */
 
-import { type Address, type Hex, encodeAbiParameters } from 'viem'
+import { type Address, type Hex, encodeAbiParameters, keccak256 } from 'viem'
 import { describe, expect, it } from 'vitest'
 import type { EfsDeployment } from '../src/chain/deployments.js'
 import { hashContent } from '../src/content/hash.js'
@@ -47,7 +47,7 @@ import type { ReadContext } from '../src/reads/context.js'
 import { InvalidDirectoryQuery } from '../src/reads/directory.js'
 import { assertTrust, read, readBytes, readJson, readText } from '../src/reads/fetch.js'
 import { exists, info, locate } from '../src/reads/file.js'
-import { list } from '../src/reads/list.js'
+import { FILE_RESOLVE_CONCURRENCY, list } from '../src/reads/list.js'
 import { readabilityAddresses, readabilityGap } from '../src/reads/readability.js'
 import type { DataRef, DataUID, DirEntry } from '../src/types.js'
 
@@ -233,8 +233,14 @@ function makeCtx(opts: {
           return edges[`${parent}|${name}`] ?? ZERO
         }
         case 'getFilesAtPath': {
-          const [anchor] = args.args as [Hex]
-          return { items: filesByAnchor[anchor] ?? files, nextCursor: '0x' as Hex }
+          // Lens-scoped like EFSFileView.getFilesAtPath: only items by an attester in
+          // the `attesters` argument, walked in that (precedence) order.
+          const [anchor, attesters] = args.args as [Hex, readonly Address[]]
+          const all = filesByAnchor[anchor] ?? files
+          const items = attesters.flatMap((a) =>
+            all.filter((it) => it.attester.toLowerCase() === a.toLowerCase()),
+          )
+          return { items, nextCursor: '0x' as Hex }
         }
         case 'getActivePinSlot': {
           const [anchor, attester] = args.args as [Hex, Address]
@@ -1368,6 +1374,55 @@ describe('list', () => {
     expect(p.items.map((e) => e.dataUID)).toEqual([uid(0x3a1), uid(0x3a2), uid(0x3a3)])
   })
 
+  it('caps the per-file resolutions at FILE_RESOLVE_CONCURRENCY in flight (a big page never bursts)', async () => {
+    // `limit` is uncapped, so a 40-entry page must not fire 40 eth_calls at once at
+    // a non-batching client — chunks of the cap, results still in page order.
+    const n = 40
+    const anchors = Array.from({ length: n }, (_, i) => uid(0x2b00 + i))
+    const ctx = makeCtx({
+      edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
+      dirPage: {
+        items: anchors.map((a, i) => fileItem({ uid: a, name: `f${i}`, isFolder: false })),
+        nextCursor: 0n,
+      },
+      filesByAnchor: Object.fromEntries(
+        anchors.map((a, i) => [a, [fileItem({ uid: uid(0x3b00 + i), parentUID: a })]]),
+      ),
+    })
+    const inner = ctx.publicClient.readContract.bind(ctx.publicClient)
+    let inFlight = 0
+    let maxInFlight = 0
+    ctx.publicClient.readContract = async (args) => {
+      if (args.functionName !== 'getFilesAtPath') return inner(args)
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise((r) => setTimeout(r, 0))
+      inFlight -= 1
+      return inner(args)
+    }
+    const p = await list(() => ctx, '/docs', { lens: LENS, limit: n }).byPage()
+    expect(maxInFlight).toBeLessThanOrEqual(FILE_RESOLVE_CONCURRENCY)
+    expect(maxInFlight).toBe(FILE_RESOLVE_CONCURRENCY) // the cap is used, not serialized
+    expect(p.items.map((e) => (e.kind === 'file' ? e.dataUID : undefined))).toEqual(
+      anchors.map((_, i) => uid(0x3b00 + i)),
+    )
+  })
+
+  it('a DATA placed only by an attester OUTSIDE the listing lens is not reported', async () => {
+    const ctx = makeCtx({
+      edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
+      dirPage: { items: dirEntries, nextCursor: 0n },
+      // Only OTHER placed DATA at a.md.
+      filesByAnchor: { [A_ANCHOR]: [fileItem({ uid: A_DATA, attester: OTHER })] },
+    })
+    const [mine] = await list(() => ctx, '/docs', { lens: LENS }).toArray({ limit: 1 })
+    expect(mine).toEqual({ name: 'a.md', kind: 'file', anchorUID: A_ANCHOR })
+    const [both] = await list(() => ctx, '/docs', { lens: lens([LENS, OTHER]) }).toArray({
+      limit: 1,
+    })
+    expect(both?.kind === 'file' ? both.dataUID : undefined).toBe(A_DATA)
+  })
+
   it('omits dataUID when nothing is placed at the file anchor under the lens', async () => {
     const ctx = makeCtx({
       edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
@@ -1750,6 +1805,51 @@ describe('readabilityGap agrees with the default strict reads (symlink → DATA)
     const ctx = world('good')
     expect(await gapOf(ctx)).toBeUndefined()
     await expect(readText(ctx, '/docs/readme.md', opts)).resolves.toBe('hello')
+  })
+
+  /** A world where D is AUTHORED by OTHER and the voucher LENS holds a mirror + a
+   * hash; OTHER (the author) attests `authorHash`. */
+  const authoredWorld = (voucherHash: string, authorHash: string | undefined) => {
+    const AUTHOR_KEY_PROP = uid(0x3002)
+    const ctx = makeCtx({
+      keyAnchors: { [`${D}|contentHash`]: HASH_KEY },
+      mirrors: [{ uri, attester: LENS }],
+      pinTargets: {
+        [`${HASH_KEY}|${LENS.toLowerCase()}`]: HASH_PROP,
+        ...(authorHash !== undefined
+          ? { [`${HASH_KEY}|${OTHER.toLowerCase()}`]: AUTHOR_KEY_PROP }
+          : {}),
+      },
+      attestations: {
+        [HASH_PROP]: propertyData(voucherHash),
+        ...(authorHash !== undefined ? { [AUTHOR_KEY_PROP]: propertyData(authorHash) } : {}),
+      },
+    })
+    const inner = ctx.publicClient.readContract.bind(ctx.publicClient)
+    ctx.publicClient.readContract = async (args) => {
+      if (args.functionName === 'getAttestation' && (args.args?.[0] as Hex) === D) {
+        return { ...attestation({ uid: D, schema: SCHEMAS.data }), attester: OTHER }
+      }
+      return inner(args)
+    }
+    return ctx
+  }
+  const sha = (b: Uint8Array) => hashContent(b)
+  const keccakClaim = (b: Uint8Array) => `f1b20${keccak256(b).slice(2)}`
+
+  it("refuses a voucher hash that CONTRADICTS the DATA author's (same function, other digest)", async () => {
+    const other = new TextEncoder().encode('not hello')
+    expect(await gapOf(authoredWorld(sha(bytes), sha(other)))).toBe('contentHash-mismatch')
+  })
+
+  it("passes when the voucher's hash agrees with the author's, or the author has none", async () => {
+    expect(await gapOf(authoredWorld(sha(bytes), sha(bytes)))).toBeUndefined()
+    expect(await gapOf(authoredWorld(sha(bytes), undefined))).toBeUndefined()
+  })
+
+  it('passes claims under DIFFERENT hash functions (not comparable without the bytes)', async () => {
+    const other = new TextEncoder().encode('not hello')
+    expect(await gapOf(authoredWorld(sha(bytes), keccakClaim(other)))).toBeUndefined()
   })
 
   it("another attester's contentHash does not count — reads scope it to resolvedBy", async () => {

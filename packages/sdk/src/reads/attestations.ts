@@ -7,9 +7,9 @@
  *
  * The design specifies "one multicall of `eas.getAttestation(uid)` over many items,
  * `allowFailure:true`". The SDK's narrow read surface ({@link ReadPublicClient}) is
- * a typed `readContract` only — and the SDK-constructed public client sets
- * `batch:{ multicall:true }`, so concurrent `readContract`s fired in the SAME TICK
- * are coalesced by viem into one Multicall3 `aggregate3` automatically (principle 5:
+ * a typed `readContract` only — and the SDK-constructed public client enables
+ * `batch.multicall` (8 KiB calldata budget), so concurrent `readContract`s fired in the
+ * SAME TICK are coalesced by viem into a few Multicall3 `aggregate3`s (principle 5:
  * same-tick concurrency is the correctness requirement). We therefore fan out via
  * `Promise.allSettled` — a revoked/absent UID rejects per-item (degraded), never
  * failing the whole batch — which is exactly viem's `allowFailure:true` posture

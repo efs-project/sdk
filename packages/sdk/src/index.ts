@@ -209,10 +209,14 @@ function resolveClients(config: EfsClientConfig): {
     // `readContract`s fired in the same tick (every internal bulk path uses
     // `Promise.all`) coalesce into one aggregate3. NOT imposed on a user-supplied
     // `publicClient` (the ViemConfig path below) — batching is their call there.
+    // `batchSize` is the aggregate's CALLDATA budget: viem's 1024-byte default fits
+    // only ~3 lens-scoped view calls (`getFilesAtPath` is 228 + 32·lenses bytes), so
+    // a listing page's per-file lookups would split into many eth_calls; 8 KiB keeps
+    // a 16-call chunk in one or two aggregates while staying far below node limits.
     const publicClient = createPublicClient({
       chain: config.chain,
       transport,
-      batch: { multicall: true },
+      batch: { multicall: { batchSize: 8192 } },
     })
     const walletClient =
       config.account !== undefined
@@ -1560,6 +1564,8 @@ export type {
   DataRef,
   DataUID,
   DirEntry,
+  DirEntryDir,
+  DirEntryFile,
   ReadOpts,
   ReadOptions,
   ExpandToken,

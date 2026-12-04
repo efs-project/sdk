@@ -36,12 +36,24 @@
  * the file's anchor under the SAME lens the listing used, via the shared
  * {@link readWinningPlacement} (`getFilesAtPath(anchor, attesters, DATA_SCHEMA_UID,
  * …)` — exactly step 2 of `locate`/`fs.read`'s literal path walk). The per-file reads
- * for one page are issued concurrently (`Promise.all`), so a multicall-batching
- * client folds them into one aggregate call per page. When no lens attester placed
+ * run in concurrent chunks of at most {@link FILE_RESOLVE_CONCURRENCY}, so a page never
+ * fires an unbounded burst at the RPC (`limit` has no upper cap); on a
+ * multicall-batching client each chunk folds into a few aggregate calls (viem splits a
+ * batch by calldata size — the SDK-constructed client raises that to 8 KiB; a
+ * user-supplied client keeps its own batching, or none). When no lens attester placed
  * DATA at the anchor (an anchor with no live placement under this lens), the entry
  * carries no `dataUID` — absence, not an error. Symlinks are NOT followed here
  * (the listing reports the literal placement, like `locate` without
  * `followRedirects`).
+ *
+ * The page read and the per-file reads are NOT pinned to one block. Each is a valid
+ * chain state on its own (anchors are permanent; a file's `dataUID` is the winner as
+ * of its own read — the same answer `locate` gives at that moment), and pinning would
+ * cost more than it buys here: the `ReadPublicClient`/`ReadSource` seam carries
+ * no block parameter, viem caches `getBlockNumber` (a write-then-list could read a
+ * pre-write block), and a fallback or load-balanced RPC can be asked for a block one
+ * of its backends has not seen yet, failing a listing that otherwise works. This
+ * matches `resolvePlacement`, which also reads unpinned and cross-checks instead.
  *
  * ## Filtered view (excludes / minWeights) — ADR-0011 / contracts ADR-0054
  *
@@ -163,27 +175,41 @@ function toDirEntry(item: FileSystemItem): DirEntry {
     // non-canonical foreign data — keep the on-chain form
   }
   // `item.uid` is the CHILD ANCHOR for both kinds (EFSFileView._buildFileSystemItems).
-  return { name, kind: item.isFolder ? 'dir' : 'file', anchorUID: item.uid as AnchorUID }
+  const anchorUID = item.uid as AnchorUID
+  return item.isFolder ? { name, kind: 'dir', anchorUID } : { name, kind: 'file', anchorUID }
 }
+
+/** The most per-file `getFilesAtPath` reads one page keeps in flight. A page's `limit`
+ * is uncapped, so firing every lookup at once could burst hundreds of `eth_call`s at a
+ * non-batching client (rate-limit 429s fail the whole page); chunks of this size keep
+ * the burst bounded while each chunk still lands in one tick for multicall folding. */
+export const FILE_RESOLVE_CONCURRENCY = 16
 
 /** Map one page of raw items to {@link DirEntry}s, resolving every FILE entry's
  * winning DATA under the listing's lens (see the module note). The per-file reads run
- * concurrently so a multicall-batching client folds them into one aggregate call. A
- * read failure propagates (never degraded to a missing `dataUID`, which would look
- * like a genuine "nothing placed here"). */
+ * in concurrent chunks of {@link FILE_RESOLVE_CONCURRENCY}. A read failure propagates
+ * (never degraded to a missing `dataUID`, which would look like a genuine "nothing
+ * placed here"). */
 async function toDirEntries(
   ctx: ReadContext,
   attesters: readonly Address[],
   rawItems: readonly FileSystemItem[],
 ): Promise<DirEntry[]> {
   const entries = rawItems.filter((it) => it.uid !== ZERO_UID).map(toDirEntry)
-  return Promise.all(
-    entries.map(async (entry) => {
-      if (entry.kind !== 'file') return entry
-      const winner = await readWinningPlacement(ctx, entry.anchorUID, attesters)
-      return winner !== undefined ? { ...entry, dataUID: winner.uid as DataUID } : entry
-    }),
-  )
+  const out: DirEntry[] = []
+  for (let i = 0; i < entries.length; i += FILE_RESOLVE_CONCURRENCY) {
+    const chunk = entries.slice(i, i + FILE_RESOLVE_CONCURRENCY)
+    out.push(
+      ...(await Promise.all(
+        chunk.map(async (entry): Promise<DirEntry> => {
+          if (entry.kind !== 'file') return entry
+          const winner = await readWinningPlacement(ctx, entry.anchorUID, attesters)
+          return winner !== undefined ? { ...entry, dataUID: winner.uid as DataUID } : entry
+        }),
+      )),
+    )
+  }
+  return out
 }
 
 /** Parse an opaque string cursor into the on-chain `uint256` start index

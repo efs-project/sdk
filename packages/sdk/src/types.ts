@@ -286,27 +286,40 @@ export type EfsList<T> = AsyncIterable<T> & {
 /** One entry in a directory listing. The design specifies dir entries (a name
  * plus its anchoring UID and kind), not raw refs (review A11): a listing needs
  * the entry's name and whether it's a file or a directory, which a bare
- * `DataRef` can't carry. */
-export type DirEntry = {
+ * `DataRef` can't carry. A discriminated union on `kind`: narrow on
+ * `entry.kind === 'file'` before reading `dataUID`. */
+export type DirEntry = DirEntryDir | DirEntryFile
+
+/** The fields every {@link DirEntry} carries. */
+type DirEntryBase = {
   /** The entry's DECODED human name within the listed directory (the on-chain
    * canonical specs/02 form decoded back — so `fs.read(dir + '/' + entry.name)`
    * round-trips). A non-canonical foreign name is surfaced verbatim (fail-soft).
    * The canonical on-chain form is recomputable via `encodeName(entry.name)`. */
   name: string
-  /** Whether this entry is a file or a subdirectory. */
-  kind: 'file' | 'dir'
-  /** The entry's own ANCHOR UID — ALWAYS present. For `kind: 'dir'` it is the
-   * folder's path node; for `kind: 'file'` it is the FILE's anchor (the stable slot
-   * its placements hang under — what the directory views return as an item's
-   * `uid`). Branded {@link AnchorUID}: never a DATA, so never pass it where a
-   * {@link DataUID} is expected. */
+  /** The entry's own ANCHOR UID — ALWAYS present. For a dir it is the folder's
+   * path node; for a file it is the FILE's anchor (the stable slot its placements
+   * hang under — what the directory views return as an item's `uid`). Branded
+   * {@link AnchorUID}: never a DATA, so never pass it where a {@link DataUID} is
+   * expected. */
   anchorUID: AnchorUID
-  /** `kind: 'file'` only — the DATA that WINS at this file's anchor under the SAME
-   * lens the listing used (first-attester-wins over the active placement PINs —
-   * exactly what `fs.locate(dir + '/' + entry.name, { lens })` returns for a
-   * literal, no-`followRedirects` walk). ABSENT when no lens attester has a live
-   * placement at the anchor (the anchor exists but nothing is placed there under
-   * this lens) — and always absent on `kind: 'dir'`. */
+}
+
+/** A subdirectory entry of a {@link DirEntry} listing. */
+export type DirEntryDir = DirEntryBase & {
+  kind: 'dir'
+}
+
+/** A file entry of a {@link DirEntry} listing. */
+export type DirEntryFile = DirEntryBase & {
+  kind: 'file'
+  /** The DATA that WINS at this file's anchor under the SAME lens the listing used
+   * (first-attester-wins over the active placement PINs — exactly what
+   * `fs.locate(dir + '/' + entry.name, { lens })` returns for a literal,
+   * no-`followRedirects` walk). ABSENT when no lens attester has a live placement
+   * at the anchor (the anchor exists but nothing is placed there under this lens).
+   * Resolved by a separate read after the page read, so a placement that changes
+   * in between is reflected as of that later read. */
   dataUID?: DataUID
 }
 
