@@ -5,7 +5,15 @@
  * passthrough, and `walk()` for cause-chain traversal.
  */
 
-import { BaseError, ContractFunctionRevertedError, isHex, size } from 'viem'
+import {
+  BaseError,
+  CallExecutionError,
+  ContractFunctionRevertedError,
+  EstimateGasExecutionError,
+  ExecutionRevertedError,
+  isHex,
+  size,
+} from 'viem'
 import type { Hex } from 'viem'
 import { easAbi } from './eas/abi.js'
 
@@ -709,6 +717,21 @@ function isAbiRevertData(raw: unknown): boolean {
   return n >= 4 && (n - 4) % 32 === 0
 }
 
+/** The first ABI-shaped revert payload (see {@link isAbiRevertData}) on a string
+ * `data` field anywhere in `err`'s cause chain (the raw node error carries it).
+ * Cycle-guarded. */
+function revertDataInChain(err: unknown): Hex | undefined {
+  const seen = new Set<unknown>()
+  let cur: unknown = err
+  while (cur != null && !seen.has(cur)) {
+    seen.add(cur)
+    const data = (cur as { data?: unknown }).data
+    if (isAbiRevertData(data)) return data as Hex
+    cur = (cur as { cause?: unknown }).cause
+  }
+  return undefined
+}
+
 /**
  * `undefined` when `revert` carries real revert evidence; otherwise (viem built
  * it from a `-32603`, or from data that is not revert data) the RpcError
@@ -876,6 +899,35 @@ export function classifyError(err: unknown): EfsError {
       // may already be in the mempool. Without revert evidence it is an RPC
       // error, NOT a decoded revert, so it must not read as a definite refusal.
       return new RpcError(internal, err)
+    }
+    // A node revert viem never decoded: Geth answers `-32000 "execution reverted"`
+    // with the revert bytes in `data`, and viem builds an `ExecutionRevertedError`,
+    // not a `ContractFunctionRevertedError`. Decode the bytes against easAbi so the
+    // message names the error either way. Only a revert from a SIMULATION RPC
+    // (`eth_estimateGas` / `eth_call`, wrapped as EstimateGas/CallExecutionError) is a
+    // decoded revert, hence a definite refusal: those calls cannot broadcast, and a
+    // local account sends only after its estimate succeeds. A `-32000` answered by
+    // the SEND itself (a node-signed `eth_sendTransaction`) stays an RpcError: -32000
+    // is exactly what makes viem retry as `wallet_sendTransaction` and throw the
+    // RETRY's answer, so the revert may be the retry's while the first send (say,
+    // 'already known') sits in the mempool.
+    if (err.walk((e) => e instanceof ExecutionRevertedError) !== null) {
+      const data = revertDataInChain(err)
+      if (data !== undefined) {
+        const decoded = fromRevert(
+          new ContractFunctionRevertedError({ abi: easAbi, data, functionName: 'unknown' }),
+          err,
+        )
+        const simulated =
+          err.walk(
+            (e) => e instanceof EstimateGasExecutionError || e instanceof CallExecutionError,
+          ) !== null
+        if (simulated) return decoded
+        return new RpcError(
+          `${decoded.shortMessage} The node answered the send itself with this revert, so whether it was broadcast is not proven.`,
+          err,
+        )
+      }
     }
   }
 

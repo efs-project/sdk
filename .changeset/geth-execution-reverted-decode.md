@@ -1,0 +1,5 @@
+---
+"@efs/sdk": patch
+---
+
+A Geth `-32000 "execution reverted"` that carries revert data is now decoded against the EAS ABI, so the error names the revert (`InvalidSchema` → `SchemaMismatch`, a custom error, or `Error(string)` shown by length). viem builds an `ExecutionRevertedError` for this shape and never decodes it, so it used to read as a generic `RpcError`. Only a revert from a simulation call counts as a decoded revert and a definite send refusal. That means `eth_estimateGas` or `eth_call` (wrapped as `EstimateGasExecutionError` / `CallExecutionError`), for example a local account's estimate, which runs before anything is signed or sent. When a node-signed `eth_sendTransaction` answers with the revert itself, it stays an `RpcError`, not a definite refusal, with the decoded revert in its message. viem retries a `-32000` send as `wallet_sendTransaction` and throws the retry's answer, so that revert can mask a first send that is already in the mempool. Data that is not ABI-shaped, such as a 32-byte transaction hash, is never decoded.
