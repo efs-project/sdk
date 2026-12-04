@@ -12,7 +12,7 @@ import { hashContent } from '../src/content/hash.js'
 import { EfsError } from '../src/errors.js'
 import type { ReadContext } from '../src/reads/context.js'
 import { overview } from '../src/reads/overview.js'
-import { ParentNotFoundError } from '../src/reads/resolve.js'
+import { ParentNotFoundError, resolvePathToAnchor } from '../src/reads/resolve.js'
 import { type PlannedAttestation, REF, buildFileWriteGraph } from '../src/writes/graph.js'
 import { type OverviewWriteContext, setOverview } from '../src/writes/overview.js'
 
@@ -483,6 +483,24 @@ describe('setOverview — orchestrator (ADR-0011)', () => {
     } as unknown as OverviewWriteContext
     const err = await setOverview('/docs', '# hi', ctx).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(EfsError)
+    expect((err as EfsError).code).toBe('InvalidArgument')
+    expect((err as EfsError).message).toMatch(/has no '\/tags\/system' tag definition/)
+  })
+
+  it('through the REAL path walk: a deployment with no /tags at all → InvalidArgument', async () => {
+    const root = `0x${'11'.repeat(32)}` as Hex
+    const client = {
+      async readContract(a: { functionName: string; args?: readonly unknown[] }) {
+        if (a.functionName === 'rootAnchorUID') return root
+        if (a.functionName === 'resolvePath') return ZERO // neither `tags` nor `system`
+        throw new Error(`unexpected ${a.functionName}`)
+      },
+    }
+    const indexer = `0x${'22'.repeat(20)}` as Address
+    const ctx = {
+      resolveAnchorPath: (p: string) => resolvePathToAnchor(client as never, indexer, p),
+    } as unknown as OverviewWriteContext
+    const err = await setOverview('/docs', '# hi', ctx).catch((e: unknown) => e)
     expect((err as EfsError).code).toBe('InvalidArgument')
     expect((err as EfsError).message).toMatch(/has no '\/tags\/system' tag definition/)
   })

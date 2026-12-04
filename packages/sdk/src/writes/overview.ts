@@ -51,7 +51,9 @@ function overviewPath(container: string): string {
 export interface OverviewWriteContext extends FileWriteContext {
   /** Resolve a path string to its anchor UID via the indexer (the SAME walk
    * `resolvePathToAnchor` / `efs.graph.tags` use). Injected so this module reuses the
-   * read engine's resolver without importing the whole read context. */
+   * read engine's resolver without importing the whole read context. A missing
+   * anchor is the zero UID OR a thrown `ParentNotFoundError` (both are refused);
+   * any other throw propagates. */
   readonly resolveAnchorPath: (path: string) => Promise<Hex>
 }
 
@@ -63,6 +65,8 @@ export interface OverviewWriteContext extends FileWriteContext {
  *   deployment is missing the canonical `system` tag-definition — without it the
  *   marker TAG cannot be authored, and silently writing an untagged README would
  *   expose it as a visible sibling, the exact footgun this verb avoids).
+ * @throws {EfsError} `RpcError`, `WrongChain`, … when the `/tags/system` lookup's
+ *   reads fail (before anything is sent).
  */
 export async function setOverview(
   container: string,
