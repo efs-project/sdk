@@ -63,6 +63,22 @@ export const AMBIGUOUS_SEND_ERRORS: ReadonlyArray<readonly [string, WalletSendEr
   ["(c) Rabby-style -32603 'already known', no data", { code: -32603, message: 'already known' }],
   ["(c) bare node -32000 'already known'", { code: -32000, message: 'already known' }],
   ['(e) plain -32603 with a message and NO revert data', { code: -32603, message: INTERNAL }],
+  [
+    "(f) -32603 with 'already known' as a string in data",
+    { code: -32603, message: INTERNAL, data: 'already known' },
+  ],
+  [
+    "(f) -32603 wrapping 'already known' with the text again in data.data",
+    {
+      code: -32603,
+      message: INTERNAL,
+      data: { code: -32000, message: 'already known', data: 'already known' },
+    },
+  ],
+  [
+    "(f) -32603 carrying the pending tx's 32-byte hash as data",
+    { code: -32603, message: INTERNAL, data: `0x${'ab'.repeat(32)}` },
+  ],
 ]
 
 /** Positive controls: real revert evidence → ContractReverted (a definite refusal). */
@@ -82,6 +98,23 @@ export const REVERT_SEND_ERRORS: ReadonlyArray<readonly [string, WalletSendError
   [
     'code 3 execution reverted with data',
     { code: 3, message: 'execution reverted: nope', data: ERROR_STRING_REVERT },
+  ],
+  [
+    "MetaMask -32603 wrapping Geth's data-less -32000 'execution reverted'",
+    { code: -32603, message: INTERNAL, data: { code: -32000, message: 'execution reverted' } },
+  ],
+  ["-32603 'execution reverted' with no data", { code: -32603, message: 'execution reverted' }],
+  [
+    "Hardhat -32603 'VM Exception …' reason-less revert with data '0x'",
+    {
+      code: -32603,
+      message: 'VM Exception while processing transaction: reverted without a reason string',
+      data: '0x',
+    },
+  ],
+  [
+    'a revert from a contract outside the ABI (unknown selector + one word)',
+    { code: -32603, message: INTERNAL, data: `0xdeadbeef${'00'.repeat(31)}01` },
   ],
 ]
 

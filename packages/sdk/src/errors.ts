@@ -5,7 +5,7 @@
  * passthrough, and `walk()` for cause-chain traversal.
  */
 
-import { BaseError, ContractFunctionRevertedError } from 'viem'
+import { BaseError, ContractFunctionRevertedError, isHex, size } from 'viem'
 import type { Hex } from 'viem'
 import { easAbi } from './eas/abi.js'
 
@@ -618,7 +618,12 @@ const DEFINITE_SEND_REFUSALS: ReadonlySet<string> = new Set([
   //
   // `UserRejected` (4001) stays definite: masking needs a wallet that answers
   // -32000 to `eth_sendTransaction` and then prompts again for the retry, which
-  // we accept as a theoretical gap.
+  // we accept as a theoretical gap. The same retry can surface a REVERT: the
+  // first send answers 'already known', the wallet re-estimates the
+  // `wallet_sendTransaction` retry against pending state, which now reverts,
+  // and viem throws that revert (`ContractReverted`, definite) while the first
+  // tx sits in the mempool. That too needs a wallet that implements
+  // `wallet_sendTransaction`; accepted as the same theoretical gap.
   'UserRejected', // 4001 — the user declined to sign
   // `Unauthorized` (4100) and `UnsupportedMethod` (4200) are deliberately
   // ABSENT: they are the natural answers to the `wallet_sendTransaction`
@@ -684,22 +689,44 @@ function numericCode(err: unknown): number | undefined {
 
 const EXECUTION_REVERTED_CODE = 3
 const INTERNAL_RPC_ERROR_CODE = -32603
-const EXECUTION_REVERTED_TEXT = /execution reverted/i
+// Geth/reth say `execution reverted`; Hardhat/Ganache say `VM Exception while
+// processing transaction: reverted ...` (with `data: '0x'` for a reason-less
+// revert).
+const EXECUTION_REVERTED_TEXT = /execution reverted|VM Exception while processing transaction/i
+
+/** `true` for bytes shaped like ABI revert data: a 4-byte selector followed by
+ * whole 32-byte words. A revert from a contract outside our ABI (decoding
+ * failed) still has this shape; a node error string or a bare 32-byte tx hash
+ * that a wallet put in `data` does not. */
+function isAbiRevertData(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !isHex(raw, { strict: true })) return false
+  const n = size(raw)
+  return n >= 4 && (n - 4) % 32 === 0
+}
 
 /**
  * `undefined` when `revert` carries real revert evidence; otherwise (viem built
- * it from a `-32603` with no revert data) the RpcError headline to use instead.
+ * it from a `-32603`, or from data that is not revert data) the RpcError
+ * headline to use instead.
  *
- * Evidence is: revert data (`raw` beyond `0x`, or a decoded error), an
- * `EXECUTION_REVERTED` (`3`) code anywhere in the cause chain or a wrapped
- * `data` object, or a node message saying `execution reverted`. A revert error
- * with NO `-32603` in its chain (a code-3 bare revert, or one built directly)
- * is left alone — only the -32603 synthesis is demoted.
+ * Evidence is: an ABI-decoded error, `raw` shaped like ABI revert data (see
+ * {@link isAbiRevertData}), an `EXECUTION_REVERTED` (`3`) code anywhere in the
+ * cause chain or a wrapped `data` object, or a node message saying it reverted.
+ * A revert error with NO `-32603` in its chain and no malformed `raw` (a code-3
+ * bare revert, or one built directly) is left alone.
+ *
+ * Malformed `raw` matters on its own: viem's getContractError passes any
+ * string `data` (or `data.data`) through as revert data, so a wallet answering
+ * `{ code: -32603, data: 'already known' }` or with the pending tx's hash
+ * becomes a "revert" — and when decoding that fails viem REPLACES the revert's
+ * cause with the decode error, so the `-32603` is no longer in the chain.
  */
 function internalErrorWithoutRevert(revert: ContractFunctionRevertedError): string | undefined {
-  if ((revert.raw !== undefined && revert.raw !== '0x') || revert.data !== undefined) {
-    return undefined
-  }
+  if (revert.data !== undefined) return undefined
+  const raw: unknown = revert.raw
+  const hasRaw = raw !== undefined && raw !== '0x'
+  if (hasRaw && isAbiRevertData(raw)) return undefined
+  const malformedRaw = hasRaw
   const isRevertText = (v: unknown): boolean =>
     typeof v === 'string' && EXECUTION_REVERTED_TEXT.test(v)
   let nodeMessage: string | undefined
@@ -730,11 +757,13 @@ function internalErrorWithoutRevert(revert: ContractFunctionRevertedError): stri
     }
     cur = (cur as { cause?: unknown }).cause
   }
-  if (!sawInternal) return undefined
-  const detail = nodeMessage ?? rawMessage
-  return detail !== undefined
-    ? `Internal JSON-RPC error (code ${INTERNAL_RPC_ERROR_CODE}): ${detail}`
-    : `Internal JSON-RPC error (code ${INTERNAL_RPC_ERROR_CODE}).`
+  if (!sawInternal && !malformedRaw) return undefined
+  const rawText = malformedRaw ? String(raw).slice(0, 80) : undefined
+  const detail = nodeMessage ?? rawMessage ?? rawText
+  const head = sawInternal
+    ? `Internal JSON-RPC error (code ${INTERNAL_RPC_ERROR_CODE})`
+    : 'Node error carrying data that is not revert data'
+  return detail !== undefined ? `${head}: ${detail}` : `${head}.`
 }
 
 /**
