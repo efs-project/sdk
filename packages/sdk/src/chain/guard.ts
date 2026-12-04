@@ -9,9 +9,10 @@
  * pre-check could likewise join a stale request and let the write go out on the new chain.
  *
  * {@link liveChainId} therefore asks the client's transport directly:
- * `client.request({ method: 'eth_chainId' })` without `dedupe`, which viem never merges. Each
- * check is a request sent at the moment of the check, so a post-check is always sent after
- * the read it guards has resolved. It is still one call per check; nothing is cached.
+ * `client.request({ method: 'eth_chainId' })` without `dedupe`, which viem never merges, and
+ * gathers only checks asked for in the same tick into one request sent after all of them.
+ * A check never joins a request already sent, so a post-check is always answered by a request
+ * sent after the read it guards resolved. Nothing is cached across ticks.
  */
 import type { PublicClient, WalletClient } from 'viem'
 import { EfsError } from '../errors.js'
@@ -23,18 +24,46 @@ export type ChainIdClient = {
   request?: (args: { method: 'eth_chainId' }) => Promise<unknown>
 }
 
-const HEX_QUANTITY = /^0x[0-9a-fA-F]{1,16}$/
+/** A chain id as a hex quantity that fits a safe integer (13 hex digits < 2^53). */
+const HEX_QUANTITY = /^0x[0-9a-fA-F]{1,13}$/
+
+/** Per client: a check gathered in this tick and not yet sent. */
+const gathering = new WeakMap<object, Promise<number>>()
 
 /**
- * The client's LIVE chain id, from a fresh `eth_chainId` that is never merged with one already
- * in flight. A malformed answer throws: an unparseable chain id is not "the right chain".
+ * The client's LIVE chain id, from an `eth_chainId` sent AFTER this call, never one already in
+ * flight. Checks asked for in the same tick share one request, sent once the tick's synchronous
+ * work and queued microtasks have run (`queueMicrotask`). That keeps the safety property: every
+ * caller's answer comes from a request sent after it asked. A read's post-check, asked once the
+ * read resolved, is therefore always answered by a request sent after the read. Reads that
+ * resolve together (one multicall aggregate) share one post-check instead of sending one each.
+ *
+ * A malformed answer throws: an unparseable chain id is not "the right chain". The answer is the
+ * provider's own; a wallet that answers from stale state is beyond what a check can see.
  */
-export async function liveChainId(client: ChainIdClient): Promise<number> {
+export function liveChainId(client: ChainIdClient): Promise<number> {
+  // A plain object or test double with no transport: its own getChainId semantics apply.
+  // Every production caller passes a viem client, which always has `request`.
   if (typeof client.request !== 'function') return client.getChainId()
-  const raw = await client.request({ method: 'eth_chainId' })
+  const open = gathering.get(client)
+  if (open) return open
+  const request = client.request.bind(client)
+  const sent = new Promise<unknown>((resolve, reject) => {
+    queueMicrotask(() => {
+      gathering.delete(client) // later callers get a new request: this one is going out now
+      request({ method: 'eth_chainId' }).then(resolve, reject)
+    })
+  }).then(parseChainId)
+  gathering.set(client, sent)
+  return sent
+}
+
+function parseChainId(raw: unknown): number {
   if (typeof raw !== 'string' || !HEX_QUANTITY.test(raw)) {
+    const shown = typeof raw === 'string' ? JSON.stringify(raw) : `a ${typeof raw}`
     throw new EfsError(
-      `EFS: eth_chainId returned ${JSON.stringify(raw)}, not a hex quantity; cannot verify the chain.`,
+      `EFS: eth_chainId returned ${shown}, not a hex quantity; cannot verify the chain.`,
+      { code: 'RpcError' },
     )
   }
   return Number.parseInt(raw.slice(2), 16)
@@ -89,9 +118,9 @@ export function chainGuardedWallet(
 /**
  * Wrap a public client so every chain-touching READ (`readContract`, `getCode`,
  * `getEnsAddress`) checks the LIVE chain against `deploymentChainId()` before AND after the
- * call ({@link assertChainMatches}). Two uses: (1) the `efs.raw.*` read instances bound to
- * construction-time addresses, and (2) the `readContext` read engines, which resolve the
- * deployment from the live chain and then issue reads. A mutable provider that switches
+ * call ({@link assertChainMatches}). Used by the `efs.raw.*` read instances bound to
+ * construction-time addresses, the `readContext` read engines, write planning, the EAS verbs
+ * and the capability probe: each resolves the deployment and then issues reads. A mutable provider that switches
  * networks between resolution and the read would otherwise hit the resolved chain's
  * addresses on the new chain, returning false misses or wrong-chain data. `getCode` is
  * included because the `web3://` (SSTORE2) read transport code-copies chunks by address.
