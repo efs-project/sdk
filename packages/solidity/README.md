@@ -69,9 +69,10 @@ contract MyApp is EFSWriter {
     /// Place an existing DATA at a path anchor (the hardlink / "pin" primitive).
     /// The DATA must be YOUR OWN (authored by this contract, `ForeignDataUID`
     /// otherwise), a real DATA (`NotDataUID`), and carry at least one of your
-    /// active MIRRORs (`NoActiveMirror`) — lens-scoped reads resolve retrieval
-    /// metadata under the placing attester, so anything else places a file
-    /// that is visible but unreadable.
+    /// active MIRRORs (`NoActiveMirror`) AND your canonical `contentHash`
+    /// (`MissingContentHash` / `MalformedContentHash`) — lens-scoped reads resolve
+    /// retrieval metadata under the placing attester, and the default strict reads
+    /// need the hash, so anything else places a file that is visible but unreadable.
     function place(IEFSIndexerWrite indexer, bytes32 anchor, bytes32 dataUID)
         external
         returns (bytes32 pinUID)
