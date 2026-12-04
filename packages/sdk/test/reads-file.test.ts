@@ -773,6 +773,57 @@ describe('info on a folder (the migration prototype read /whitepapers as exists:
     }
   })
 
+  it('a link that leads to no placed file under followRedirects is absent, never the literal folder', async () => {
+    // Each case follows a link and finds no file. The literal path's anchors are not
+    // what was resolved, so they must not be probed as a folder.
+    const OTHER_ANCHOR = uid(0x78)
+    const link = (from: Hex, target: Hex, n: number) => ({
+      [`${from}|${LENS.toLowerCase()}`]: { redirectUID: uid(0xf00 + n), target, kind: 2 },
+    })
+    // A chain longer than any hop cap: FILE_ANCHOR -> c1 -> c2 -> ... -> c40.
+    const chain: Record<string, { redirectUID: Hex; target: Hex; kind: number }> = {}
+    const chainNodes: Record<string, Hex> = { [FILE_ANCHOR]: SCHEMAS.anchor }
+    let from: Hex = FILE_ANCHOR
+    for (let n = 1; n <= 40; n++) {
+      const to = uid(0x7000 + n)
+      Object.assign(chain, link(from, to, n))
+      chainNodes[to] = SCHEMAS.anchor
+      from = to
+    }
+    const cases = {
+      // The link resolves to another anchor where nobody in the lens placed a file.
+      'link to an unplaced anchor': {
+        redirects: link(FILE_ANCHOR, OTHER_ANCHOR, 1),
+        nodes: { [OTHER_ANCHOR]: SCHEMAS.anchor, [FILE_ANCHOR]: SCHEMAS.anchor },
+      },
+      // A link to a folder: fs.list does not follow links, so this is absent too.
+      'link to a folder': {
+        redirects: link(FILE_ANCHOR, DOCS_ANCHOR, 1),
+        nodes: { [DOCS_ANCHOR]: SCHEMAS.anchor, [FILE_ANCHOR]: SCHEMAS.anchor },
+      },
+      // /docs links to a DATA, so /docs/readme.md has no parent to descend into.
+      'link to a DATA partway along the path': {
+        redirects: link(DOCS_ANCHOR, DATA_UID, 1),
+        nodes: { [DATA_UID]: SCHEMAS.data, [DOCS_ANCHOR]: SCHEMAS.anchor },
+      },
+      'a chain past the hop cap (DepthExceeded)': { redirects: chain, nodes: chainNodes },
+    }
+    for (const [name, c] of Object.entries(cases)) {
+      const ctx = makeCtx({ edges: README_EDGES, files: [], ...c })
+      const opts = { lens: LENS, followRedirects: true } as const
+      const i = await info(ctx, '/docs/readme.md', opts)
+      expect(i.exists, name).toBe(false)
+      expect(i.kind, name).toBeUndefined()
+      expect(await exists(ctx, '/docs/readme.md', opts), name).toBe(false)
+      expect(await locate(ctx, '/docs/readme.md', opts), name).toBeNull()
+      // Read literally (no followRedirects), the generic leaf anchor is a folder.
+      expect(await info(ctx, '/docs/readme.md', { lens: LENS }), name).toMatchObject({
+        exists: true,
+        kind: 'dir',
+      })
+    }
+  })
+
   it('a folder under followRedirects is still a folder', async () => {
     const ctx = makeCtx({ edges: README_EDGES, files: [] })
     const opts = { lens: LENS, followRedirects: true } as const
