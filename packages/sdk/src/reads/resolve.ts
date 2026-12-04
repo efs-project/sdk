@@ -41,6 +41,7 @@ import { edgeResolverAbi } from '../chain/abi/edgeResolver.js'
 import { indexerAbi } from '../chain/abi/indexer.js'
 import { EfsError } from '../errors.js'
 import { type CanonicalName, encodeName } from '../names/segment.js'
+import { read } from './context.js'
 
 /** The empty UID (`bytes32(0)`) — the kernel's "name slot is empty" sentinel and
  * the seed type for the generic (folder) anchor flavor. */
@@ -135,7 +136,7 @@ export async function resolvePathToAnchor(
 ): Promise<Hex> {
   const segments = splitPath(path) // human — for error messages
   const canonical = segments.map(encodeName) // encode-early: throws before any read
-  const root = (await publicClient.readContract({
+  const root = (await read(publicClient, {
     address: indexerAddr,
     abi: indexerAbi,
     functionName: 'rootAnchorUID',
@@ -144,7 +145,7 @@ export async function resolvePathToAnchor(
   let parent = root
   const resolved: string[] = []
   for (let i = 0; i < canonical.length; i++) {
-    const child = (await publicClient.readContract({
+    const child = (await read(publicClient, {
       address: indexerAddr,
       abi: indexerAbi,
       functionName: 'resolvePath',
@@ -181,7 +182,7 @@ export async function resolveFilePathToAnchor(
   if (segments.length === 0) return ZERO_UID // the root is a folder, never a file
   const canonical = segments.map(encodeName) // encode-early: throws before any read
 
-  const root = (await publicClient.readContract({
+  const root = (await read(publicClient, {
     address: indexerAddr,
     abi: indexerAbi,
     functionName: 'rootAnchorUID',
@@ -191,7 +192,7 @@ export async function resolveFilePathToAnchor(
   let parent = root
   const resolved: string[] = []
   for (let i = 0; i < canonical.length - 1; i++) {
-    const child = (await publicClient.readContract({
+    const child = (await read(publicClient, {
       address: indexerAddr,
       abi: indexerAbi,
       functionName: 'resolvePath',
@@ -205,7 +206,7 @@ export async function resolveFilePathToAnchor(
   // The file leaf: the DATA-typed slot first (where the SDK writes file anchors),
   // then the generic slot as a fallback (legacy file anchors / router parity).
   const leaf = canonical[canonical.length - 1] as CanonicalName
-  const dataAnchor = (await publicClient.readContract({
+  const dataAnchor = (await read(publicClient, {
     address: indexerAddr,
     abi: indexerAbi,
     functionName: 'resolveAnchor',
@@ -213,7 +214,7 @@ export async function resolveFilePathToAnchor(
   })) as Hex
   if (dataAnchor !== ZERO_UID) return dataAnchor
 
-  return (await publicClient.readContract({
+  return (await read(publicClient, {
     address: indexerAddr,
     abi: indexerAbi,
     functionName: 'resolvePath',
@@ -312,7 +313,7 @@ export async function resolveOrPlanParents(
   const canonicalParents = parentSegments.map(encodeName)
   const canonicalFileName = encodeName(fileName)
 
-  const root = (await publicClient.readContract({
+  const root = (await read(publicClient, {
     address: indexerAddr,
     abi: indexerAbi,
     functionName: 'rootAnchorUID',
@@ -325,7 +326,7 @@ export async function resolveOrPlanParents(
   const existingAncestorUIDs: Hex[] = []
   for (let i = 0; i < canonicalParents.length; i++) {
     const segment = canonicalParents[i] as CanonicalName
-    const child = (await publicClient.readContract({
+    const child = (await read(publicClient, {
       address: indexerAddr,
       abi: indexerAbi,
       functionName: 'resolvePath',
@@ -452,7 +453,7 @@ export async function planExistingAncestorVisibilityTags(
   // (Promise.all), so covering the FULL chain costs no extra round trips.
   const exists = await Promise.all(
     bottomUp.map(async (ancestor) => {
-      const [hasTag] = (await publicClient.readContract({
+      const [hasTag] = (await read(publicClient, {
         address: input.edgeResolver,
         abi: edgeResolverAbi,
         functionName: 'getActiveTagWeight',

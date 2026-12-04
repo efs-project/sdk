@@ -12,7 +12,10 @@
  */
 
 import type { Address, Hex } from 'viem'
+import { sepolia } from 'viem/chains'
 import { describe, expect, it } from 'vitest'
+import { EfsError, RpcError } from '../src/errors.js'
+import { createEfsClient } from '../src/index.js'
 import {
   ParentNotFoundError,
   type ResolvePublicClient,
@@ -326,5 +329,60 @@ describe('canonical segment encoding (specs/02)', () => {
     const { client, calls } = makeResolver({ [`${ROOT}|Q%2526A`]: wrong })
     expect(await resolvePathToAnchor(client, INDEXER, '/Q%26A')).toBe(wrong)
     expect(calls[0]?.name).toBe('Q%2526A')
+  })
+})
+
+describe('path-walk RPC failures surface as typed EfsErrors (ADR-0007)', () => {
+  // The path walk used to call `readContract` directly, so a node failure
+  // leaked as a raw viem ContractFunctionExecutionError from every fs read.
+  const failing = {
+    request: async ({ method }: { method: string }) => {
+      if (method === 'eth_chainId') return '0xaa36a7'
+      throw Object.assign(new Error('header not found'), { code: -32000 })
+    },
+  }
+  const efs = createEfsClient({ provider: failing as never, chain: sepolia })
+  const verbs: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [
+    ['fs.locate', () => efs.fs.locate('/docs/readme.md')],
+    [
+      'fs.locate (followRedirects)',
+      () => efs.fs.locate('/docs/readme.md', { followRedirects: true }),
+    ],
+    ['fs.exists', () => efs.fs.exists('/docs/readme.md')],
+    ['fs.info', () => efs.fs.info('/docs/readme.md')],
+    ['fs.read', () => efs.fs.read('/docs/readme.md')],
+    ['fs.readText', () => efs.fs.readText('/docs/readme.md')],
+    ['fs.list', () => efs.fs.list('/docs').byPage()],
+    ['fs.list (excludes)', () => efs.fs.list('/docs', { excludes: ['nsfw'] }).byPage()],
+  ]
+  for (const [name, call] of verbs) {
+    it(`${name} throws an RpcError, not a raw viem error`, async () => {
+      const err = await call().then(
+        () => undefined,
+        (e: unknown) => e,
+      )
+      expect(err).toBeInstanceOf(EfsError)
+      expect(err).toBeInstanceOf(RpcError)
+    })
+  }
+
+  it('the walk keeps ParentNotFoundError for a genuinely missing segment', async () => {
+    const client: ResolvePublicClient = {
+      async readContract({ functionName }) {
+        return functionName === 'rootAnchorUID' ? ROOT : ZERO_UID
+      },
+    }
+    await expect(resolvePathToAnchor(client, INDEXER, '/nope')).rejects.toBeInstanceOf(
+      ParentNotFoundError,
+    )
+  })
+
+  it('a stub readContract failure is classified, not passed through raw', async () => {
+    const client: ResolvePublicClient = {
+      async readContract() {
+        throw Object.assign(new Error('header not found'), { code: -32000 })
+      },
+    }
+    await expect(resolvePathToAnchor(client, INDEXER, '/docs')).rejects.toBeInstanceOf(RpcError)
   })
 })
