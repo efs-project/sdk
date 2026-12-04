@@ -758,8 +758,15 @@ function internalErrorWithoutRevert(revert: ContractFunctionRevertedError): stri
     cur = (cur as { cause?: unknown }).cause
   }
   if (!sawInternal && !malformedRaw) return undefined
-  const rawText = malformedRaw ? String(raw).slice(0, 80) : undefined
-  const detail = nodeMessage ?? rawMessage ?? rawText
+  // The wallet's own words beat the walk's `rawMessage`: with malformed `raw`
+  // that is often viem's decode failure ('value_.slice is not a function'),
+  // or the -32603 headline repeated.
+  const rawText = !malformedRaw
+    ? undefined
+    : typeof raw === 'string'
+      ? raw.slice(0, 80)
+      : `non-string data (${typeof raw})`
+  const detail = nodeMessage ?? rawText ?? rawMessage
   const head = sawInternal
     ? `Internal JSON-RPC error (code ${INTERNAL_RPC_ERROR_CODE})`
     : 'Node error carrying data that is not revert data'

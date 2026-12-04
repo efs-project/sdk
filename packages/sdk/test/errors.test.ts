@@ -229,6 +229,30 @@ describe('wallet -32603 "Internal JSON-RPC error" is not a revert (duplicate-sen
     )
   })
 
+  it("the headline shows the wallet's text from `data`, not a repeat of the -32603 message", async () => {
+    const err = await viemSendError({
+      code: -32603,
+      message: 'Internal JSON-RPC error.',
+      data: 'already known',
+    })
+    expect(classifyError(err).shortMessage).toBe(
+      'Internal JSON-RPC error (code -32603): already known',
+    )
+  })
+
+  it('a non-string `data.data` is RpcError, not definite, and its headline hides the viem decode TypeError', async () => {
+    const err = await viemSendError({
+      code: -32603,
+      message: 'Internal JSON-RPC error.',
+      data: { data: { foo: 1 } },
+    })
+    const out = classifyError(err)
+    expect(out).toBeInstanceOf(RpcError)
+    expect(isDefiniteSendRefusal(err)).toBe(false)
+    expect(out.shortMessage).not.toMatch(/is not a function/)
+    expect(out.shortMessage).toMatch(/non-string data \(object\)/)
+  })
+
   for (const [label, shape] of REVERT_SEND_ERRORS) {
     it(`control: ${label} → ContractReverted, a definite refusal`, async () => {
       const err = await viemSendError(shape)
