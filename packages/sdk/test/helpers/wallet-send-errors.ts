@@ -151,33 +151,28 @@ export async function viemSendError(
 
 const ALREADY_KNOWN: WalletSendError = { code: -32000, message: 'already known' }
 
+const AMBIGUOUS_PROVIDER_CODES: ReadonlyArray<readonly [number, string]> = [
+  [4200, 'The requested method is not supported.'],
+  [4100, 'The requested account and/or method has not been authorized.'],
+  [4900, 'The provider is disconnected from all chains.'],
+  [4901, 'The provider is disconnected from the specified chain.'],
+]
+
 /**
- * Sends whose surfacing error is 4200/4100 — either viem's `wallet_sendTransaction`
- * retry answering it (masking an 'already known' first send), or the wallet
- * answering `eth_sendTransaction` with it directly. Never a definite refusal.
+ * Sends whose surfacing error is 4200/4100/4900/4901 — either viem's
+ * `wallet_sendTransaction` retry answering it (masking an 'already known'
+ * first send), or the wallet answering `eth_sendTransaction` with it directly
+ * (a disconnect is ambiguous on its own: the request may have reached the
+ * node). Never a definite refusal.
  * Each entry: [label, eth_sendTransaction error, wallet_sendTransaction error?].
  */
 export const MASKED_SEND_ERRORS: ReadonlyArray<
   readonly [string, WalletSendError, WalletSendError | undefined]
-> = [
+> = AMBIGUOUS_PROVIDER_CODES.flatMap(([code, message]) => [
   [
-    "'already known', then the wallet_sendTransaction retry answers 4200",
+    `'already known', then the wallet_sendTransaction retry answers ${code}`,
     ALREADY_KNOWN,
-    { code: 4200, message: 'The requested method is not supported.' },
-  ],
-  [
-    "'already known', then the wallet_sendTransaction retry answers 4100",
-    ALREADY_KNOWN,
-    { code: 4100, message: 'The requested account and/or method has not been authorized.' },
-  ],
-  [
-    'eth_sendTransaction answered 4200 directly',
-    { code: 4200, message: 'The requested method is not supported.' },
-    undefined,
-  ],
-  [
-    'eth_sendTransaction answered 4100 directly',
-    { code: 4100, message: 'The requested account and/or method has not been authorized.' },
-    undefined,
-  ],
-]
+    { code, message },
+  ] as const,
+  [`eth_sendTransaction answered ${code} directly`, { code, message }, undefined] as const,
+])

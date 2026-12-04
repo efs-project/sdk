@@ -625,7 +625,9 @@ const DEFINITE_SEND_REFUSALS: ReadonlySet<string> = new Set([
   // retry, so they cannot prove the first send was refused. The cost: a wallet
   // that truly lacks the method (or refuses the account) reports
   // "may have been sent" instead of "not sent".
-  'Disconnected', // 4900/4901 — the provider is not connected to a chain
+  // `Disconnected` (4900/4901) is ABSENT too: a disconnect during a send is
+  // inherently ambiguous — the request may already have reached the node —
+  // independent of viem's retry (which can also surface it).
   // A DECODED contract revert: the node simulated and rejected it. Only with
   // real revert evidence — a bare `-32603` that viem dressed up as a revert
   // classifies as `RpcError` (see `internalErrorWithoutRevert`).
