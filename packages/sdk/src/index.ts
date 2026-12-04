@@ -32,6 +32,12 @@ import {
   resolveDeployment,
   verifyDeployment,
 } from './chain/deployments.js'
+import {
+  assertChainMatches,
+  chainGuardedPublicClient,
+  chainGuardedWallet,
+  liveChainId as readLiveChainId,
+} from './chain/guard.js'
 import { type DecodedAttestation, decodeAttestation } from './decode.js'
 import {
   type AttestationRequest,
@@ -566,38 +572,6 @@ function chainIdOf(publicClient: PublicClient): number {
 }
 
 /**
- * Fail closed when the wallet would write to a DIFFERENT chain than the EFS deployment.
- * The deployment (contract addresses + schema UIDs) is resolved from the PUBLIC client's
- * chain, but `writeContract` runs on the WALLET's chain. If they differ — a `ViemConfig`
- * with a public client on one chain and a wallet bound or connected to another — the
- * EAS/storage txs would be sent on the wallet chain to the public chain's addresses, and
- * receipts awaited on the public chain (a silent cross-chain write). Queries the wallet's
- * LIVE connected chain (`getChainId()` → `eth_chainId`) — NOT the bound `wallet.chain`,
- * which can go stale if an injected wallet switches networks after the client is built.
- */
-/**
- * Throw `WrongChain` unless `client`'s LIVE chain (`getChainId()` → `eth_chainId`) matches
- * the EFS deployment's chain. The deployment (addresses + UIDs) is resolved from the public
- * client's chain, but the actual call lands on the provider's CURRENT chain — which a bound
- * `chain` can't reflect after an injected wallet switches networks. Unlike
- * {@link assertWalletOnDeploymentChain} there is NO bound-account early-return: the op can
- * proceed regardless of a bound account (a raw `.write.*` with a per-call `account`, or a
- * raw read), so the chain must be checked unconditionally.
- */
-async function assertChainMatches(
-  client: { getChainId(): Promise<number> },
-  deploymentChainId: number,
-): Promise<void> {
-  const liveChainId = await client.getChainId()
-  if (liveChainId !== deploymentChainId) {
-    throw new EfsError(
-      `EFS: the client is on chain ${liveChainId} but the EFS deployment is chain ${deploymentChainId}. The operation would target the wrong chain's contracts. Use a client on the deployment's chain.`,
-      { code: 'WrongChain' },
-    )
-  }
-}
-
-/**
  * Fail closed when the wallet would write to a DIFFERENT chain than the EFS deployment
  * (the higher-level write verbs: `fs.write`/`setOverview`/`efs.eas.*`/standalone namespaces).
  * Those derive the attester from the BOUND account, so an unbound wallet fails closed with
@@ -631,92 +605,6 @@ async function assertWriteChain(
   if (wallet.account === undefined) return
   await assertChainMatches(wallet, deploymentChainId)
   await assertChainMatches(publicClient, deploymentChainId)
-}
-
-/**
- * Wrap a wallet client so every `writeContract` runs the {@link assertChainMatches} preflight
- * first. The `efs.raw.*` escape hatch builds viem `getContract` instances whose `.write.*`
- * methods call `walletClient.writeContract` directly — bypassing the per-verb guard. Checks
- * the chain UNCONDITIONALLY (not the account-gated {@link assertWalletOnDeploymentChain}):
- * viem raw writes accept a per-call `account`, so an UNBOUND wallet on a different chain can
- * still broadcast — the guard must fire regardless of a bound account. Reads pass through.
- */
-function chainGuardedWallet(wallet: WalletClient, deploymentChainId: () => number): WalletClient {
-  return new Proxy(wallet, {
-    get(target, prop, receiver) {
-      if (prop === 'writeContract') {
-        const write = target.writeContract.bind(target)
-        return (async (args: Parameters<WalletClient['writeContract']>[0]) => {
-          await assertChainMatches(target, deploymentChainId())
-          return write(args)
-        }) as WalletClient['writeContract']
-      }
-      return Reflect.get(target, prop, receiver)
-    },
-  }) as WalletClient
-}
-
-/**
- * Wrap a public client so every chain-touching READ (`readContract` and `getCode`) first
- * validates the LIVE chain matches `deploymentChainId()` ({@link assertChainMatches}). Two
- * uses: (1) the `efs.raw.*` read instances bound to construction-time addresses, and (2) the
- * `readContext` read engines, which resolve the deployment from the live chain and then issue
- * reads — a mutable provider that switches networks between resolution and the read (or after
- * construction) would otherwise hit the resolved chain's addresses on the new chain, returning
- * false misses / wrong-chain data. Guarding fails closed on drift. `getCode` is included
- * because the `web3://` (SSTORE2) read transport code-copies chunks by address. `getEnsAddress`
- * IS guarded too (r3741740331): the client holds ONE provider, so an ENS lens resolves on
- * whatever chain that provider is currently on — under drift the resolved ATTESTER comes from
- * another chain's registry while the guarded EFS reads run on the deployment chain, yielding a
- * false absence or another lens's data. (The earlier "cross-chain by nature" exemption bought
- * nothing: with a single client it made resolution nondeterministic rather than cross-chain.
- * Deliberate cross-chain ENS would need its own client, not provider drift.)
- */
-function chainGuardedPublicClient(
-  client: PublicClient,
-  deploymentChainId: () => number,
-): PublicClient {
-  return new Proxy(client, {
-    get(target, prop, receiver) {
-      if (prop === 'readContract') {
-        const readFn = target.readContract.bind(target)
-        return (async (args: Parameters<PublicClient['readContract']>[0]) => {
-          await assertChainMatches(target, deploymentChainId())
-          const out = await readFn(args)
-          // Re-check AFTER the read resolves: a provider that switched between
-          // the pre-check and the eth_call executed the call on chain B — its
-          // result must not be accepted as chain-A data (the capability probe
-          // would cache chain-B bytecode under chain A; ordinary reads would
-          // return wrong-chain values). The post-check narrows the TOCTOU
-          // window to a single in-flight request and fails closed on drift.
-          await assertChainMatches(target, deploymentChainId())
-          return out
-        }) as PublicClient['readContract']
-      }
-      if (prop === 'getCode') {
-        const getCodeFn = target.getCode.bind(target)
-        return (async (args: Parameters<PublicClient['getCode']>[0]) => {
-          await assertChainMatches(target, deploymentChainId())
-          const out = await getCodeFn(args)
-          // Same post-check as readContract — see above.
-          await assertChainMatches(target, deploymentChainId())
-          return out
-        }) as PublicClient['getCode']
-      }
-      if (prop === 'getEnsAddress') {
-        const ensFn = target.getEnsAddress.bind(target)
-        return (async (args: Parameters<PublicClient['getEnsAddress']>[0]) => {
-          await assertChainMatches(target, deploymentChainId())
-          const out = await ensFn(args)
-          // Same post-check as readContract — an address resolved on a drifted
-          // chain must never become the lens attester for deployment-chain reads.
-          await assertChainMatches(target, deploymentChainId())
-          return out
-        }) as PublicClient['getEnsAddress']
-      }
-      return Reflect.get(target, prop, receiver)
-    },
-  }) as PublicClient
 }
 
 // Type-level write gate: a write-capable config (an `account` in the provider form,
@@ -786,12 +674,12 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
    * networks after the client is built, and `readContract` goes to the provider's CURRENT
    * chain — resolving from the bound chain would query the OLD deployment's addresses on
    * the new chain (false misses / wrong-chain data). Reads use this so a chain switch is
-   * reflected (or surfaces `DeploymentNotFound`). One `getChainId()` per read op; a
+   * reflected (or surfaces `DeploymentNotFound`). One `eth_chainId` per read op (`chain/guard.ts` `liveChainId`: never merged with one in flight); a
    * provider `chainChanged`-subscription cache is a future optimization. (Writes keep their
    * own live-wallet guard, {@link assertWalletOnDeploymentChain}.)
    */
   const liveDeployment = async (): Promise<EfsDeployment> =>
-    resolveDeployment(await publicClient.getChainId(), override)
+    resolveDeployment(await readLiveChainId(publicClient), override)
   const requireWallet = () => {
     if (!walletClient) throw new WalletRequired()
   }
@@ -1313,7 +1201,7 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
         // detectAccount's cache with the stale construction-time id would mix new-chain
         // bytecode/capabilities into an old-chain cache slot and return the wrong
         // `kind`/gasless status after a switch. Sample FIRST, then pin the probe to it.
-        const liveChainId = await publicClient.getChainId()
+        const liveChainId = await readLiveChainId(publicClient)
         // Compose the narrow DetectClient: `getCode` routes through the chain-GUARDED
         // client pinned to the sampled `liveChainId` — a provider that drifts between the
         // sample above and the probe read would otherwise return chain-B bytecode that gets

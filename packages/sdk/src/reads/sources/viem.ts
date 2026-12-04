@@ -12,6 +12,7 @@
  */
 
 import type { Address, Hex, PublicClient } from 'viem'
+import { liveChainId } from '../../chain/guard.js'
 import { EfsError } from '../../errors.js'
 import type { ReadSource } from '../source.js'
 
@@ -34,7 +35,8 @@ export function viemReadSource(client: PublicClient, opts?: { chainId?: number }
     readContract: (a) => client.readContract(a as Parameters<PublicClient['readContract']>[0]),
     getCode: (a: { address: Address }) => client.getCode(a) as Promise<Hex | undefined>,
     getEnsAddress: (a: { name: string }) => client.getEnsAddress(a),
-    getChainId: () => client.getChainId(),
+    // A fresh eth_chainId per call, never merged with one in flight (chain/guard.ts).
+    getChainId: () => liveChainId(client),
     capabilities: {
       kind: 'live',
       state: 'head',
