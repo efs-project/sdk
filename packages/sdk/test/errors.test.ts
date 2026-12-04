@@ -117,6 +117,63 @@ describe('classifyError (ADR-0007 classifier)', () => {
     expect(out.cause).toBe(revert)
   })
 
+  it('a named custom error keeps its arguments in the headline; strings show only a length', () => {
+    const uid = `0x${'ab'.repeat(32)}`
+    const revert = new ContractFunctionRevertedError({
+      abi: [{ type: 'error', name: 'SomeCustomError', inputs: [] }],
+      functionName: 'attest',
+      data: '0x',
+    })
+    Object.defineProperty(revert, 'data', {
+      value: {
+        errorName: 'NotAnchorUID',
+        args: [uid, 7n, true, 'https://user:secret@example.org/x', [1n]],
+      },
+      configurable: true,
+    })
+    const out = classifyError(revert)
+    expect(out).toBeInstanceOf(ContractReverted)
+    expect(out.shortMessage).toBe(
+      `Contract reverted with NotAnchorUID(${uid}, 7, true, <string, 33 chars>, …).`,
+    )
+    expect(out.shortMessage).not.toContain('secret')
+  })
+
+  it('a no-argument custom error headline is unchanged', () => {
+    const revert = new ContractFunctionRevertedError({
+      abi: [{ type: 'error', name: 'SomeCustomError', inputs: [] }],
+      functionName: 'attest',
+      data: '0x',
+    })
+    Object.defineProperty(revert, 'data', {
+      value: { errorName: 'AlreadyRevoked', args: [] },
+      configurable: true,
+    })
+    expect(classifyError(revert).shortMessage).toBe('Contract reverted with AlreadyRevoked.')
+  })
+
+  it('an InvalidSchema revert is a definite send refusal; a reason-text match names the reason', () => {
+    const revert = new ContractFunctionRevertedError({
+      abi: easAbi,
+      functionName: 'attest',
+      data: toFunctionSelector('InvalidSchema()'),
+    })
+    expect(isDefiniteSendRefusal(revert)).toBe(true)
+    expect(classifyError(revert).shortMessage).toContain('(revert: InvalidSchema)')
+    const byReason = new ContractFunctionRevertedError({
+      abi: [{ type: 'error', name: 'SomeCustomError', inputs: [] }],
+      functionName: 'attest',
+      data: '0x',
+    })
+    Object.defineProperty(byReason, 'reason', {
+      value: 'Invalid schema for this resolver',
+      configurable: true,
+    })
+    const out = classifyError(byReason)
+    expect(out).toBeInstanceOf(SchemaMismatchError)
+    expect(out.shortMessage).toContain('(revert: "Invalid schema for this resolver")')
+  })
+
   it('wraps an unrecognized plain Error in a generic EfsError, preserving cause', () => {
     const plain = new Error('something odd happened')
     const out = classifyError(plain)
