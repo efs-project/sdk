@@ -12,7 +12,12 @@ import {
   resolveTransport,
   summarizeUri,
 } from '../src/mirror/index.js'
-import { containsSwarmKey } from '../src/mirror/transport.js'
+import {
+  type ResolvedTransport,
+  containsSwarmKey,
+  transportCandidates,
+  validateSwarmGateways,
+} from '../src/mirror/transport.js'
 import { validateMirrorUri } from '../src/writes/edge.js'
 
 const enc = (s: string) => new TextEncoder().encode(s)
@@ -212,6 +217,9 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
       ['https://bee.example/#secret'],
       ['ftp://bee.example'],
       ['not a url secret'],
+      // A base path starting with // (or \, which parses as /) reads as another host.
+      ['https://good.example', 'https://gw.example//secret'],
+      ['https://gw.example/\\secret'],
       'https://bee.example' as unknown as string[],
     ]) {
       const err = await fetchVerified(['data:,ok'], hashContent(enc('ok')), {
@@ -222,6 +230,186 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
       expect(String(err)).not.toContain('secret')
     }
     expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  // A gateway whose base path starts with // used to be resolved as a relative URL
+  // (`//bee/bzz/…` names the host `bee`); the namespace guard then threw inside the
+  // map over ALL gateways, so even a good gateway listed first was never tried and
+  // the error blamed the mirror. Now the path is set, never resolved, and a bad
+  // gateway costs only itself.
+  it('a bad gateway entry costs only that gateway, for every gateway list', async () => {
+    const ok = hashContent(enc('ok'))
+    const cid = 'bafytest'
+    const txid = `${'a'.repeat(42)}A`
+    const cases = [
+      { mirror: `ipfs://${cid}`, option: 'ipfsGateways', path: `/ipfs/${cid}` },
+      { mirror: `ar://${txid}`, option: 'arweaveGateways', path: `/${txid}` },
+    ] as const
+    for (const { mirror, option, path } of cases) {
+      for (const bad of ['https://gw.example//bee', 'https://gw.example/\\bee', 'not a url']) {
+        // Good first, bad second: the good gateway is fetched.
+        const called: string[] = []
+        const fetchImpl = (async (url: string) => {
+          called.push(url)
+          return new Response('ok')
+        }) as typeof fetch
+        const first = await fetchVerified([mirror], ok, {
+          [option]: ['https://good.example', bad],
+          fetchImpl,
+        })
+        expect(first.verification).toBe('matches-author')
+        // Bad first, good second: the bad one is a recorded, skipped attempt.
+        const second = await fetchVerified([mirror], ok, {
+          [option]: [bad, 'https://good.example'],
+          fetchImpl,
+        })
+        expect(second.verification).toBe('matches-author')
+        expect(second.attempts).toEqual([
+          expect.objectContaining({
+            url: bad.startsWith('https:') ? 'https://gw.example/…' : `${option}[0]`,
+            reason: expect.stringMatching(new RegExp(`^${option}\\[0\\]: the entry `)),
+          }),
+        ])
+        expect(called).toEqual([`https://good.example${path}`, `https://good.example${path}`])
+        // Bad only: a clear error about the gateway, not the mirror; nothing fetched.
+        const err = await fetchVerified([mirror], ok, { [option]: [bad], fetchImpl }).catch(
+          (e: Error) => e,
+        )
+        expect(err).toBeInstanceOf(AllMirrorsFailedError)
+        expect(String(err)).toContain(`${option}[0]: the entry`)
+        expect(String(err)).not.toContain('unsupported mirror URI')
+        expect(called).toHaveLength(2)
+      }
+    }
+  })
+
+  it('a // base path is refused for swarm up front, and per gateway for a direct caller', () => {
+    const resolved = resolveTransport(`bzz://${REF}/`)
+    for (const bad of ['https://gw.example//bee', 'https://gw.example/\\bee']) {
+      expect(() => validateSwarmGateways([bad])).toThrow(/base path starting with \/\//)
+      const candidates = transportCandidates(resolved, {
+        swarmGateways: ['https://good.example', bad],
+      })
+      expect(candidates[0]?.url?.href).toBe(`https://good.example/bzz/${REF}/`)
+      expect(candidates[1]).toEqual({
+        label: 'https://gw.example/…',
+        error: expect.stringMatching(
+          /^swarmGateways\[1\]: the entry has a base path starting with \/\//,
+        ),
+      })
+      // httpUrls keeps its all-or-nothing contract, naming the gateway, not the mirror.
+      expect(() => resolved.httpUrls({ swarmGateways: ['https://good.example', bad] })).toThrow(
+        /^swarmGateways\[1\]: the entry has a base path/,
+      )
+    }
+  })
+
+  // A secret in a gateway BASE PATH is allowed (some gateways key on it), so it must
+  // never reach an attempt record or an error message: the origin, `/…` and the
+  // content part identify the attempt.
+  it('elides a gateway base path (a possible secret) from attempts and errors', async () => {
+    const cid = 'bafytest'
+    const txid = `${'a'.repeat(42)}A`
+    const cases = [
+      { mirror: `bzz://${REF}/docs/a.md`, option: 'swarmGateways', part: `/bzz/${REF}/docs/a.md` },
+      { mirror: `ipfs://${cid}`, option: 'ipfsGateways', part: `/ipfs/${cid}` },
+      { mirror: `ar://${txid}`, option: 'arweaveGateways', part: `/${txid}` },
+    ] as const
+    const failures: [string, typeof fetch][] = [
+      ['an HTTP error', (async () => new Response('down', { status: 503 })) as typeof fetch],
+      [
+        'a fetch that quotes the URL',
+        (async (url: string) => {
+          throw new Error(`connect failed for ${url}`)
+        }) as typeof fetch,
+      ],
+    ]
+    for (const { mirror, option, part } of cases) {
+      for (const [, fetchImpl] of failures) {
+        const err = (await fetchVerified([mirror], hashContent(enc('ok')), {
+          [option]: ['https://bee.example/sk_SECRET123/', 'https://plain.example'],
+          fetchImpl,
+        }).catch((e: Error) => e)) as AllMirrorsFailedError
+        expect(err).toBeInstanceOf(AllMirrorsFailedError)
+        expect(String(err)).not.toContain('sk_SECRET123')
+        expect(JSON.stringify(err.attempts)).not.toContain('sk_SECRET123')
+        expect(err.attempts.map((a) => a.url)).toEqual([
+          `https://bee.example/…${part}`,
+          `https://plain.example${part}`,
+        ])
+        expect(String(err)).toContain('https://bee.example/…')
+      }
+      // A redirect hop (IPFS/Arweave follow same-origin ones; Bee refuses them) that a
+      // fetch quotes, or a bad Location, still never shows the base path.
+      if (option !== 'swarmGateways') {
+        for (const location of ['https://bee.example/sk_SECRET123/hop2', 'http://[/sk_SECRET123']) {
+          const err = (await fetchVerified([mirror], hashContent(enc('ok')), {
+            [option]: ['https://bee.example/sk_SECRET123/'],
+            fetchImpl: (async (url: string) => {
+              if (url.includes('hop2')) throw new Error(`connect failed for ${url}`)
+              return new Response(null, { status: 302, headers: { location } })
+            }) as typeof fetch,
+          }).catch((e: Error) => e)) as AllMirrorsFailedError
+          expect(err).toBeInstanceOf(AllMirrorsFailedError)
+          expect(String(err)).not.toContain('sk_SECRET123')
+          expect(String(err)).toMatch(location.includes('hop2') ? /hop2/ : /invalid redirect/)
+        }
+      }
+      // A mismatch attempt (recorded before a later gateway verifies) is elided too.
+      const out = await fetchVerified([mirror], hashContent(enc('ok')), {
+        [option]: ['https://bee.example/sk_SECRET123', 'https://plain.example'],
+        fetchImpl: (async (url: string) =>
+          new Response(url.includes('SECRET') ? 'evil' : 'ok')) as typeof fetch,
+      })
+      expect(out.verification).toBe('matches-author')
+      expect(out.attempts).toEqual([
+        expect.objectContaining({
+          url: `https://bee.example/…${part}`,
+          reason: expect.stringContaining('mismatch'),
+        }),
+      ])
+    }
+  })
+
+  it('trims every trailing slash of a gateway, building the same URLs as before', () => {
+    const urls = (mirror: string, opts: Parameters<ResolvedTransport['httpUrls']>[0]) =>
+      resolveTransport(mirror)
+        .httpUrls(opts)
+        .map((u) => u.href)
+    const gateways = ['https://gw.example//', 'https://gw.example/api//']
+    expect(() => validateSwarmGateways(gateways)).not.toThrow()
+    expect(urls(`bzz://${REF}/`, { swarmGateways: gateways })).toEqual([
+      `https://gw.example/bzz/${REF}/`,
+      `https://gw.example/api/bzz/${REF}/`,
+    ])
+    expect(urls('ipfs://bafytest/a', { ipfsGateways: gateways })).toEqual([
+      'https://gw.example/ipfs/bafytest/a',
+      'https://gw.example/api/ipfs/bafytest/a',
+    ])
+    const txid = `${'a'.repeat(42)}A`
+    expect(urls(`ar://${txid}`, { arweaveGateways: gateways })).toEqual([
+      `https://gw.example/${txid}`,
+      `https://gw.example/api/${txid}`,
+    ])
+  })
+
+  it('a ResolvedTransport built by the caller still type-checks and resolves', () => {
+    const own: ResolvedTransport = {
+      scheme: 'https',
+      uri: 'https://cdn.example/a',
+      httpUrls: () => [new URL('https://cdn.example/a')],
+    }
+    expect(transportCandidates(own)).toEqual([
+      { url: new URL('https://cdn.example/a'), label: 'https://cdn.example/a', base: '' },
+    ])
+  })
+
+  it('builds the gateway URL on the gateway host, keeping a mirror query', () => {
+    expect(
+      resolveTransport('ipfs://bafytest/dir/a.txt?x=1#f')
+        .httpUrls({ ipfsGateways: ['https://user:pw@my.gw/base/?q=gw#h'] })
+        .map((u) => u.href),
+    ).toEqual(['https://my.gw/base/ipfs/bafytest/dir/a.txt?x=1#f'])
   })
 
   it('bzz without a gateway tries other mirrors without contacting a Bee node', async () => {

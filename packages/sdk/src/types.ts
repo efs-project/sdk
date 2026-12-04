@@ -212,7 +212,12 @@ export type FetchOptions = {
   /** Arweave gateway origins (e.g. `https://arweave.net`), tried in order.
    * Overrides the built-in defaults for `ar://` mirror resolution. */
   arweaveGateways?: readonly string[]
-  /** Explicit HTTPS Bee origins for unencrypted bzz root references. No default. */
+  /** Bee gateway URLs for `bzz://` mirrors (public 64-hex references and their member
+   * paths), tried in order. No default: Swarm reads are opt-in. A base path is kept
+   * (`https://gw.example/bee`); credentials, a query, a fragment or a base path
+   * starting with `//` are refused up front. `http://` (e.g. a local node at
+   * `http://localhost:1633`) also needs `allowInsecureHttp`, and a private host
+   * `allowPrivateHosts`/`allowHosts`. */
   swarmGateways?: readonly string[]
   /**
    * Allow fetching from private/loopback/link-local hosts (disable the SSRF

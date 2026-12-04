@@ -201,6 +201,10 @@ creating a permanent Sepolia name, and writing from the curator key.
      --expect-signer 0x11CbE1b619bb9fe79e2F4C22c9A62412b3E79912 --tier a --out live-a.json
    ```
 
+   `<sepolia-rpc>` usually carries an API key (in the path, query or `user:pass@`). The
+   script prints and saves only its host, so the `--out` summary is safe to share; your
+   shell history still holds the full URL.
+
 4. **Tier (b) live.** Only after the `/transports/swarm` name is approved. It creates the
    anchor (permanent, global, first come first served) and writes 12 txs, about 27.7M gas.
 
