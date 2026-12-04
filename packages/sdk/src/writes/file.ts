@@ -59,6 +59,7 @@ import {
   WriteRevertedError,
   WriteSendUnknownError,
   WriteUidsUnknownError,
+  assertMirrorUriUnderGasPolicy,
 } from './submit.js'
 import type { SubmitterContext } from './submitter.js'
 import { type TransportGateClient, assertTransportAnchors } from './transport-gate.js'
@@ -213,6 +214,8 @@ export async function resolveMirrors(
           // plan — MirrorResolver rejects both, and in `fs.write` that L2 revert lands
           // AFTER the L1 DATA has mined, orphaning a partial write. Fail closed first.
           validateMirrorUri(uri, 'EFS write')
+          // A chain gas policy's URI cap (ADR-0024), before the transport lookup.
+          assertMirrorUriUnderGasPolicy(uri, ctx.gasPolicy?.maxMirrorUriBytes)
           return {
             uri,
             transportDefinition: await transportDefinitionFor(
@@ -291,7 +294,7 @@ export async function resolveMirrors(
     // Re-assert the live chain before each deploy (the wallet may switch networks between
     // the chunk and manager prompts) — same guard the EAS layers use.
     ...(ctx.assertChain !== undefined ? { assertChain: ctx.assertChain } : {}),
-    ...(chunkCap !== undefined ? { maxChunkBytes: chunkCap } : {}),
+    ...(chunkCap !== undefined ? { maxChunkBytes: chunkCap, explicitGasLimit: true } : {}),
   })
   // The on-chain store sent `txHashes.length` wallet txs (chunk + manager) before any
   // EAS layer — fold them into the receipt's signatureCount via the orchestrator, and

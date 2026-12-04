@@ -35,8 +35,9 @@ export type EfsGasPolicy = {
    * Highest gas ESTIMATE one `multiAttest` may have. A layer whose estimate is
    * over it is sent in parts (halved until each part fits, down to single
    * attestations); a single attestation over it fails closed before anything in
-   * its layer is sent (`GasCeilingExceeded`). The estimate is never passed to the
-   * wallet as a `gas` field — the wallet estimates as usual.
+   * its layer is sent (`GasCeilingExceeded`). Each part, and each on-chain store
+   * deploy, is sent with an explicit gas limit: its estimate + 20%, at most 2^24
+   * ({@link policyGasLimit}), so the wallet does not pad it on its own terms.
    */
   maxBatchGas: bigint
   /**
@@ -55,6 +56,27 @@ export type EfsGasPolicy = {
    */
   maxMirrorUriBytes?: number
 }
+
+/** EIP-7825's per-transaction gas cap, 2^24. Under a gas policy no SDK transaction asks
+ * for a gas LIMIT above it. */
+export const MAX_POLICY_GAS_LIMIT = 16_777_216n
+
+/**
+ * The explicit gas limit a write sends on a chain with a gas policy: the estimate plus
+ * 20% for drift between estimate and inclusion, never above 2^24. The SDK supplies it
+ * itself because a wallet left to estimate pads on its own terms (MetaMask: about
+ * 1.5x), which can turn a 15M batch into a ~22.5M limit the wallet may then refuse.
+ * With a site-supplied limit the wallet sends it as given. Every batch under a policy
+ * is estimated at most `maxBatchGas` (15M on Sepolia), so the limit is at most 2^24.
+ */
+export function policyGasLimit(estimate: bigint): bigint {
+  const padded = (estimate * 6n) / 5n
+  return padded < MAX_POLICY_GAS_LIMIT ? padded : MAX_POLICY_GAS_LIMIT
+}
+
+/** The shortest `maxMirrorUriBytes` a policy may set: the SDK's own on-chain store
+ * mirrors as a ~60-byte `web3://` URI, which must always pass. */
+const MIN_MIRROR_URI_BYTES = 256
 
 /** Sepolia's EIP-155 chain id. */
 const SEPOLIA_CHAIN_ID = 11155111
@@ -95,6 +117,12 @@ export function resolveGasPolicy(
 ): EfsGasPolicy | undefined {
   if (override === false) return undefined
   if (override === undefined) return GAS_POLICIES[chainId]
+  if (typeof override !== 'object' || override === null) {
+    throw new EfsError(
+      `EFS write: \`write.gasPolicy\` is ${String(override)} — pass a policy object, \`false\` to turn the policy off, or omit it for the built-in table.`,
+      { code: 'InvalidArgument' },
+    )
+  }
   const { maxBatchGas, maxChunkBytes, maxMirrorUriBytes } = override as Partial<EfsGasPolicy>
   if (typeof maxBatchGas !== 'bigint' || maxBatchGas <= 0n) {
     throw new EfsError(
@@ -112,10 +140,10 @@ export function resolveGasPolicy(
     maxMirrorUriBytes !== undefined &&
     (typeof maxMirrorUriBytes !== 'number' ||
       !Number.isInteger(maxMirrorUriBytes) ||
-      maxMirrorUriBytes <= 0)
+      maxMirrorUriBytes < MIN_MIRROR_URI_BYTES)
   ) {
     throw new EfsError(
-      `EFS write: \`write.gasPolicy.maxMirrorUriBytes\` is ${String(maxMirrorUriBytes)} — it must be a positive integer byte count (omit it for no limit beyond MirrorResolver's).`,
+      `EFS write: \`write.gasPolicy.maxMirrorUriBytes\` is ${String(maxMirrorUriBytes)} — it must be an integer byte count of at least ${MIN_MIRROR_URI_BYTES}, so the SDK's own \`web3://\` on-chain mirror always fits (omit it for no limit beyond MirrorResolver's).`,
       { code: 'InvalidArgument' },
     )
   }

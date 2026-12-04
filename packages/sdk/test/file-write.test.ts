@@ -124,6 +124,8 @@ interface SentLayer {
 /** A recorded on-chain storage deploy (SSTORE2 chunk init-code, or chunk manager). */
 interface SentDeploy {
   kind: 'chunk' | 'manager'
+  /** The explicit gas limit, sent only under a gas policy (ADR-0024). */
+  gas?: bigint
   /** The chunk's init code (`data`), present only for `kind: 'chunk'`. */
   data?: Hex
   /** The manager's constructor args (`address[]`), present only for `kind: 'manager'`. */
@@ -186,6 +188,11 @@ function makeCtx(
       const n = args.args[0].reduce((sum, r) => sum + r.data.length, 0)
       estimates.push(n)
       return BigInt(n) * (opts.gasPerAttestation ?? 3_000_000n)
+    },
+    // A storage deploy's estimate (only asked under a gas policy): ~1,550 gas per
+    // init-code byte + 0.21M, the measured Sepolia shape.
+    async estimateGas(args: { data: Hex }) {
+      return BigInt((args.data.length - 2) / 2) * 1_550n + 210_000n
     },
     async readContract(args: { functionName: string; args?: readonly unknown[] }) {
       if (args.functionName === 'rootAnchorUID') return ROOT
@@ -301,15 +308,24 @@ function makeCtx(
       return txHash
     },
     // SSTORE2 chunk deploy (raw init-code; no `to`). Returns the chunk address.
-    async sendTransaction(args: { data: Hex; to?: undefined }) {
-      deploys.push({ kind: 'chunk', data: args.data })
+    async sendTransaction(args: { data: Hex; to?: undefined; gas?: bigint }) {
+      deploys.push({
+        kind: 'chunk',
+        data: args.data,
+        ...(args.gas !== undefined ? { gas: args.gas } : {}),
+      })
       const hash = uid(0xc000 + deploys.length)
       deployContractAddr.set(hash, CHUNK_ADDR)
       return hash
     },
     // Chunk-manager (EFSBytesStore) deploy: (address[] chunks, string contentType_).
-    async deployContract(args: { args: readonly [readonly Address[], string] }) {
-      deploys.push({ kind: 'manager', managerArgs: args.args[0], managerContentType: args.args[1] })
+    async deployContract(args: { args: readonly [readonly Address[], string]; gas?: bigint }) {
+      deploys.push({
+        kind: 'manager',
+        managerArgs: args.args[0],
+        managerContentType: args.args[1],
+        ...(args.gas !== undefined ? { gas: args.gas } : {}),
+      })
       const hash = uid(0xe000 + deploys.length)
       deployContractAddr.set(hash, MANAGER_ADDR)
       return hash
@@ -1279,10 +1295,33 @@ describe('writeFileTier1 — per-chain gas policy (ADR-0024)', () => {
     expect(receipt.signatureCount).toBe(7)
   })
 
+  it('refuses a caller mirror URI over the policy cap before any read, deploy or send', async () => {
+    const { ctx, sent, deploys, estimates } = makeCtx({ gasPolicy: SEPOLIA_POLICY })
+    const uri = `https://example.org/${'x'.repeat(2_981)}` // 3,001 bytes
+    const err = await writeFileTier1('/docs/long.txt', CONTENT, ctx, {
+      contentType: 'text/plain',
+      mirrors: [uri],
+    }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/3001-byte URI, over this chain's 3000-byte/)
+    expect(sent).toHaveLength(0)
+    expect(deploys).toHaveLength(0)
+    expect(estimates).toHaveLength(0)
+  })
+
   it('the auto on-chain cap becomes the chain chunk size (9,400 B on Sepolia)', async () => {
     const atCap = makeCtx({ gasPolicy: SEPOLIA_POLICY })
     await writeFileTier1('/docs/c.bin', new Uint8Array(9_400), atCap.ctx)
     expect(atCap.deploys).toHaveLength(2)
+    // Both deploys carry an explicit limit, never above 2^24: a 9,400-byte chunk is
+    // ~14.8M (× 1.2 → clamped to 2^24); the manager is small.
+    expect(atCap.deploys[0]?.gas).toBe(16_777_216n)
+    expect((atCap.deploys[1]?.gas ?? 0n) > 0n).toBe(true)
+    expect((atCap.deploys[1]?.gas ?? 2n ** 25n) < 2n ** 24n).toBe(true)
+    // Without a policy the wallet estimates, as before.
+    const plain = makeCtx()
+    await writeFileTier1('/docs/p.bin', new Uint8Array(100), plain.ctx)
+    expect(plain.deploys.every((d) => d.gas === undefined)).toBe(true)
 
     const over = makeCtx({ gasPolicy: SEPOLIA_POLICY })
     const err = await writeFileTier1('/docs/d.bin', new Uint8Array(9_401), over.ctx).catch((e) => e)

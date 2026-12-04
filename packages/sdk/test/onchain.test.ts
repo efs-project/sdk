@@ -17,6 +17,7 @@ import {
   MAX_SINGLE_CHUNK_BYTES,
   MultiChunkUnsupported,
   OnchainDeployUnconfirmed,
+  OnchainGasEstimateFailed,
   OnchainSendUnknown,
   type OnchainStoreContext,
   OnchainStoreIncomplete,
@@ -36,6 +37,7 @@ function makeCtx(): {
     data?: Hex
     args?: readonly Address[]
     contentType?: string
+    gas?: bigint
   }[]
 } {
   const calls: {
@@ -43,19 +45,29 @@ function makeCtx(): {
     data?: Hex
     args?: readonly Address[]
     contentType?: string
+    gas?: bigint
   }[] = []
   const deployAddr = new Map<Hex, Address>()
   let n = 0
 
   const walletClient = {
-    async sendTransaction(args: { data: Hex }) {
-      calls.push({ kind: 'chunk', data: args.data })
+    async sendTransaction(args: { data: Hex; gas?: bigint }) {
+      calls.push({
+        kind: 'chunk',
+        data: args.data,
+        ...(args.gas !== undefined ? { gas: args.gas } : {}),
+      })
       const h = `0x${(++n).toString(16).padStart(64, '0')}` as Hex
       deployAddr.set(h, CHUNK_ADDR)
       return h
     },
-    async deployContract(args: { args: readonly [readonly Address[], string] }) {
-      calls.push({ kind: 'manager', args: args.args[0], contentType: args.args[1] })
+    async deployContract(args: { args: readonly [readonly Address[], string]; gas?: bigint }) {
+      calls.push({
+        kind: 'manager',
+        args: args.args[0],
+        contentType: args.args[1],
+        ...(args.gas !== undefined ? { gas: args.gas } : {}),
+      })
       const h = `0x${(++n).toString(16).padStart(64, '0')}` as Hex
       deployAddr.set(h, MANAGER_ADDR)
       return h
@@ -220,6 +232,95 @@ describe('storeOnchain', () => {
     // At the cap it stores as usual (chunk + manager).
     await storeOnchain(new Uint8Array(9_400), { ...ctx, maxChunkBytes: 9_400 })
     expect(calls).toHaveLength(2)
+  })
+
+  describe('explicit gas limit under a gas policy (ADR-0024)', () => {
+    const SIGNER = '0x00000000000000000000000000000000000acc01' as Address
+    /** A policy context whose node estimates each deploy with `estimate`. */
+    function policyCtx(estimate: (data: Hex) => bigint) {
+      const { ctx, calls } = makeCtx()
+      const estimates: { account: Address; data: Hex }[] = []
+      const publicClient = {
+        ...ctx.publicClient,
+        async estimateGas(args: { account: Address; data: Hex }) {
+          estimates.push(args)
+          return estimate(args.data)
+        },
+      }
+      return {
+        ctx: {
+          ...ctx,
+          publicClient,
+          account: SIGNER,
+          maxChunkBytes: 9_400,
+          explicitGasLimit: true,
+        } as OnchainStoreContext,
+        calls,
+        estimates,
+      }
+    }
+
+    it('sends each deploy with the estimate + 20%, estimated as the signer', async () => {
+      const { ctx, calls, estimates } = policyCtx(() => 1_000_000n)
+      await storeOnchain(new Uint8Array(100), ctx)
+      expect(calls.map((c) => c.gas)).toEqual([1_200_000n, 1_200_000n])
+      expect(estimates.map((e) => e.account)).toEqual([SIGNER, SIGNER])
+      // The manager estimate is of the real constructor call (bytecode + the chunk address).
+      expect(estimates[1]?.data.toLowerCase()).toContain(CHUNK_ADDR.slice(2).toLowerCase())
+    })
+
+    it('never asks for more than 2^24, whatever the estimate', async () => {
+      const { ctx, calls } = policyCtx(() => 14_750_000n) // a full 9,400-byte chunk
+      await storeOnchain(new Uint8Array(9_400), ctx)
+      expect(calls.map((c) => c.gas)).toEqual([16_777_216n, 16_777_216n])
+    })
+
+    it('without the flag no gas is sent (the wallet estimates, as before)', async () => {
+      const { ctx, calls } = makeCtx()
+      await storeOnchain(new Uint8Array(100), { ...ctx, maxChunkBytes: 9_400 })
+      expect(calls.every((c) => c.gas === undefined)).toBe(true)
+    })
+
+    it('a failed chunk estimate stops before ANY deploy (no blind 2^24 send)', async () => {
+      const { ctx, calls } = policyCtx(() => {
+        throw new Error('execution reverted')
+      })
+      const err = await storeOnchain(new Uint8Array(100), ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(OnchainGasEstimateFailed)
+      expect((err as OnchainGasEstimateFailed).code).toBe('GasEstimateFailed')
+      expect((err as OnchainGasEstimateFailed).what).toBe('SSTORE2 chunk')
+      expect(calls).toHaveLength(0)
+    })
+
+    it('a failed manager estimate stops before the manager, carrying the landed chunk', async () => {
+      let n = 0
+      const { ctx, calls } = policyCtx(() => {
+        n += 1
+        if (n === 2) throw new Error('execution reverted')
+        return 1_000_000n
+      })
+      const err = await storeOnchain(new Uint8Array(100), ctx).catch((e) => e)
+      expect(err).toBeInstanceOf(OnchainStoreIncomplete)
+      expect((err as OnchainStoreIncomplete).chunkAddress).toBe(CHUNK_ADDR)
+      expect((err as Error).cause).toBeInstanceOf(OnchainGasEstimateFailed)
+      expect(calls.map((c) => c.kind)).toEqual(['chunk'])
+    })
+
+    it('fails closed without estimateGas or a resolvable signer', async () => {
+      const { ctx, calls } = makeCtx()
+      const noEstimate = await storeOnchain(new Uint8Array(1), {
+        ...ctx,
+        account: SIGNER,
+        explicitGasLimit: true,
+      }).catch((e) => e)
+      expect(noEstimate).toBeInstanceOf(OnchainGasEstimateFailed)
+      const noSigner = await storeOnchain(new Uint8Array(1), {
+        ...policyCtx(() => 1n).ctx,
+        account: undefined,
+      }).catch((e) => e)
+      expect(noSigner).toBeInstanceOf(OnchainGasEstimateFailed)
+      expect(calls).toHaveLength(0)
+    })
   })
 
   it('aborts between the chunk and manager deploys — never sends the manager tx', async () => {

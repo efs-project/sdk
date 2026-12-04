@@ -47,7 +47,8 @@
  * chunks, pass all N addresses), not a redesign.
  */
 
-import { type Address, type Hex, toHex } from 'viem'
+import { type Address, type Hex, encodeDeployData, toHex } from 'viem'
+import { policyGasLimit } from '../chain/gas-policy.js'
 import { EfsError, classifyError, isDefiniteSendRefusal } from '../errors.js'
 import { EFS_BYTES_STORE_BYTECODE } from './onchain-bytecode.js'
 
@@ -141,12 +142,16 @@ export interface OnchainWalletClient {
     abi: typeof EFS_BYTES_STORE_ABI
     bytecode: Hex
     args: readonly [readonly Address[], string]
+    /** Sent only under a gas policy ({@link OnchainStoreContext.explicitGasLimit}). */
+    gas?: bigint
     account?: unknown
     chain?: unknown
   }): Promise<Hex>
   /** Send the SSTORE2 chunk's init-code deploy (no `to`); returns its tx hash. */
   sendTransaction(args: {
     data: Hex
+    /** Sent only under a gas policy ({@link OnchainStoreContext.explicitGasLimit}). */
+    gas?: bigint
     account?: unknown
     chain?: unknown
     to?: undefined
@@ -156,6 +161,9 @@ export interface OnchainWalletClient {
 /** The minimal viem public surface: wait for a receipt (we read `contractAddress`). */
 export interface OnchainPublicClient {
   waitForTransactionReceipt(args: { hash: Hex }): Promise<{ contractAddress?: Address | null }>
+  /** Estimate a deploy's gas as the signer. Needed only under a gas policy
+   * ({@link OnchainStoreContext.explicitGasLimit}); a viem `PublicClient` has it. */
+  estimateGas?(args: { account: Address; data: Hex }): Promise<bigint>
 }
 
 /** The deploy/wait context for {@link storeOnchain}. */
@@ -187,6 +195,12 @@ export interface OnchainStoreContext {
    *  ADR-0024). A payload over it throws {@link MultiChunkUnsupported} BEFORE any
    *  deploy. Omitted ⇒ only the EIP-170 single-chunk ceiling applies. */
   readonly maxChunkBytes?: number
+  /** Under a chain gas policy (ADR-0024): estimate each deploy as the signer and send it
+   *  with an explicit gas limit (the estimate + 20%, at most 2^24), so a wallet does not
+   *  pad it past what it will send. An estimate that cannot be made stops the deploy
+   *  before it is sent ({@link OnchainGasEstimateFailed}). Omitted ⇒ the wallet
+   *  estimates, as before. */
+  readonly explicitGasLimit?: boolean
 }
 
 /**
@@ -288,9 +302,35 @@ export async function storeOnchain(
   // networks since the caller's fs.write preflight (parent reads happen in between).
   await ctx.assertChain?.()
   const initCode = buildSstore2InitCode(bytes)
+  // Under a gas policy, the explicit limit for a deploy: estimated as the signer, then
+  // + 20%, at most 2^24. Undefined without one (the wallet estimates, as before).
+  const deployGas = async (what: string, data: Hex): Promise<{ gas?: bigint }> => {
+    if (ctx.explicitGasLimit !== true) return {}
+    const estimate = ctx.publicClient.estimateGas
+    if (estimate === undefined) {
+      throw new OnchainGasEstimateFailed(what, 'the public client has no estimateGas')
+    }
+    const signer = signerAddressOf(ctx)
+    if (signer === undefined) {
+      throw new OnchainGasEstimateFailed(
+        what,
+        'no signing account is resolvable (ctx.account, or a wallet client with a bound account)',
+      )
+    }
+    try {
+      return {
+        gas: policyGasLimit(await estimate.call(ctx.publicClient, { account: signer, data })),
+      }
+    } catch (cause) {
+      throw new OnchainGasEstimateFailed(what, 'the estimate call failed', cause)
+    }
+  }
+  const chunkGas = await deployGas('SSTORE2 chunk', initCode)
   let chunkTx: Hex
   try {
-    chunkTx = await classified(() => ctx.walletClient.sendTransaction({ data: initCode, ...fwd }))
+    chunkTx = await classified(() =>
+      ctx.walletClient.sendTransaction({ data: initCode, ...chunkGas, ...fwd }),
+    )
   } catch (cause) {
     // Refusal-vs-transport split, same rule as the manager leg below and the
     // layered submitter (r3740994134): a refusal RESPONSE proves nothing was
@@ -309,6 +349,7 @@ export async function storeOnchain(
   //    landed chunk state: a raw error would invite a blind fs.write retry that
   //    pays for a DUPLICATE chunk while this one sits on-chain.
   let managerTx: Hex
+  let managerGas: { gas?: bigint } = {}
   try {
     // Re-check the signal BETWEEN the two irreversible deploys — an abort after the
     // chunk landed must not still send the manager tx.
@@ -317,9 +358,17 @@ export async function storeOnchain(
     // is the user's chance to switch networks; the manager must not land on the new chain
     // while the chunk's receipt was awaited on the deployment chain (orphaned storage).
     await ctx.assertChain?.()
+    managerGas = await deployGas(
+      'chunk manager',
+      encodeDeployData({
+        abi: EFS_BYTES_STORE_ABI,
+        bytecode: EFS_BYTES_STORE_BYTECODE,
+        args: [[chunkAddress], ctx.contentType ?? ''],
+      }),
+    )
   } catch (cause) {
-    // PRE-send guard failures (abort / chain drift) are definitively
-    // never-broadcast — the confident "wrap the existing chunk" recovery holds.
+    // PRE-send guard failures (abort / chain drift / a failed gas estimate) are
+    // definitively never-broadcast — the confident "wrap the existing chunk" recovery holds.
     throw new OnchainStoreIncomplete(chunkAddress, chunkTx, cause)
   }
   try {
@@ -330,6 +379,7 @@ export async function storeOnchain(
         // The store reports `ctx.contentType` on its ERC-5219 path (empty ⇒
         // application/octet-stream). viem ABI-encodes the 2-arg constructor.
         args: [[chunkAddress], ctx.contentType ?? ''],
+        ...managerGas,
         ...fwd,
       }),
     )
@@ -467,6 +517,30 @@ export class OnchainStoreIncomplete extends EfsError {
   }
 }
 
+/**
+ * Under a gas policy, a storage deploy's gas could not be estimated — the public client
+ * has no `estimateGas`, no signing account is resolvable, or the estimate failed (most
+ * often because the deploy would revert). NOTHING was sent for this deploy: a deploy
+ * sent blind with the 2^24 cap would burn the whole limit if it reverted. For the
+ * manager deploy this arrives as the `cause` of {@link OnchainStoreIncomplete} (the
+ * chunk already landed).
+ */
+export class OnchainGasEstimateFailed extends EfsError {
+  override name = 'OnchainGasEstimateFailed'
+  /** Which deploy: `'SSTORE2 chunk'` or `'chunk manager'`. */
+  readonly what: string
+  constructor(what: string, reason: string, cause?: unknown) {
+    super(
+      `EFS write: could not estimate the gas of the on-chain ${what} deploy under this chain's per-transaction gas limit — ${reason}. The deploy was NOT sent.`,
+      {
+        code: 'GasEstimateFailed',
+        ...(cause !== undefined ? { cause, details: classifyError(cause).shortMessage } : {}),
+      },
+    )
+    this.what = what
+  }
+}
+
 /** A storage deploy's SEND failed WITHOUT a response — the transport dropped
  * after the request may already have reached the node, so whether the deploy
  * was broadcast is UNKNOWN: it may still mine and bill gas, and there is NO
@@ -509,4 +583,13 @@ export class OnchainDeployUnconfirmed extends EfsError {
     this.txHash = txHash
     this.what = what
   }
+}
+
+/** The address that signs the deploys: `ctx.account` (an address or an account object),
+ * else the wallet client's bound account. */
+function signerAddressOf(ctx: OnchainStoreContext): Address | undefined {
+  const a = ctx.account
+  if (typeof a === 'string') return a as Address
+  const fromCtx = (a as { address?: Address } | undefined)?.address
+  return fromCtx ?? (ctx.walletClient as { account?: { address?: Address } }).account?.address
 }

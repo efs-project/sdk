@@ -181,6 +181,8 @@ interface MockChainOptions {
   extraNoiseLog?: boolean
   /** Force a wrong UID count in the receipt (drop the last log). */
   dropLastLog?: boolean
+  /** The same, on one 1-based `writeContract` call only. */
+  dropLastLogOnCall?: number
   /** Anchor slots that ALREADY exist before the write, matched on (name, forSchema). */
   claimedAnchors?: readonly ClaimedSlot[]
   /** A front-run: when `writeContract` call `call` arrives, `slot` gets claimed just
@@ -282,7 +284,7 @@ function makeMockChain(opts: MockChainOptions = {}) {
           ),
         )
       }
-      if (opts.dropLastLog) logs.pop()
+      if (opts.dropLastLog || opts.dropLastLogOnCall === thisCall) logs.pop()
 
       const status: 'success' | 'reverted' =
         opts.receiptRevertOnCall === thisCall || race?.as === 'reverted' ? 'reverted' : 'success'
@@ -1792,6 +1794,110 @@ describe('submitWriteTier1 — per-chain gas ceiling (maxBatchGas, ADR-0024)', (
     expect((unknown as WriteSendUnknownError).notSentRefs).toEqual(props)
   })
 
+  it('notSentRefs on the remaining post-split paths: receipt unknown, UIDs unknown (M1)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const props = ['prop:contentType', 'prop:contentHash', 'prop:size']
+    const unconfirmed = await submitWriteTier1(
+      plan,
+      withCeiling(makeMockChain({ gasOf: sepoliaLike, receiptThrowOnCall: 2 }).ctx),
+    ).catch((e) => e)
+    expect(unconfirmed).toBeInstanceOf(WriteRevertedError)
+    expect((unconfirmed as WriteRevertedError).mined).toBe(false)
+    expect((unconfirmed as WriteRevertedError).notSentRefs).toEqual(props)
+
+    const uidsUnknown = await submitWriteTier1(
+      plan,
+      withCeiling(makeMockChain({ gasOf: sepoliaLike, dropLastLogOnCall: 2 }).ctx),
+    ).catch((e) => e)
+    expect(uidsUnknown).toBeInstanceOf(WriteUidsUnknownError)
+    expect((uidsUnknown as WriteUidsUnknownError).mintedRefs).toHaveLength(4)
+    expect((uidsUnknown as WriteUidsUnknownError).notSentRefs).toEqual(props)
+  })
+
+  it('sends every part with an explicit gas limit: its estimate + 20%, at most 2^24', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ gasOf: sepoliaLike })
+    await submitWriteTier1(plan, withCeiling(ctx))
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 4, 3, 2, 2])
+    for (const l of sent) {
+      const estimate = l.entries.reduce((sum, e) => sum + sepoliaLike(e), 0n)
+      const expected = (estimate * 6n) / 5n < 2n ** 24n ? (estimate * 6n) / 5n : 2n ** 24n
+      expect(l.args.gas).toBe(expected)
+      expect((l.args.gas ?? 0n) <= 2n ** 24n).toBe(true)
+    }
+  })
+
+  it('a part estimated at the full 15M ceiling is sent with exactly 2^24', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({ gasOf: () => 7_500_000n })
+    await submitWriteTier1(plan, withCeiling(ctx))
+    expect(sent[0]?.entries).toHaveLength(2) // 2 × 7.5M = 15M: fits, sent whole
+    expect(sent[0]?.args.gas).toBe(16_777_216n)
+  })
+
+  it('without a ceiling no gas field is sent (the wallet estimates, as before)', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent, estimates } = makeMockChain({ gasOf: sepoliaLike })
+    await submitWriteTier1(plan, ctx)
+    expect(estimates).toHaveLength(0)
+    expect(sent.every((l) => l.args.gas === undefined)).toBe(true)
+  })
+
+  it('a BARE revert (no reason) of several records halves: a capped node can look like that', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const { ctx, sent } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (entries) => {
+        // A resolver running out of gas under the node's cap reverts EAS with empty data.
+        if (entries.length > 4) {
+          throw new ContractFunctionRevertedError({
+            abi: [],
+            functionName: 'multiAttest',
+            data: '0x',
+          })
+        }
+      },
+    })
+    await submitWriteTier1(plan, withCeiling(ctx))
+    expect(sent.map((l) => l.entries.length)).toEqual([2, 4, 3, 2, 2])
+  })
+
+  it('a bare revert of ONE record is reported as the revert itself', async () => {
+    const plan = buildFileWriteGraph(bytesInput)
+    const revert = new ContractFunctionRevertedError({
+      abi: [],
+      functionName: 'multiAttest',
+      data: '0x',
+    })
+    const { ctx, sent } = makeMockChain({
+      gasOf: sepoliaLike,
+      estimateHook: (entries) => {
+        if (entries.some((e) => e.schema === SCHEMAS.mirror)) throw revert
+      },
+    })
+    const err = await submitWriteTier1(plan, withCeiling(ctx)).catch((e) => e)
+    expect(err).toBeInstanceOf(WriteNotSentError)
+    expect(sent).toHaveLength(1)
+    expect((err as WriteNotSentError).cause).toBe(revert)
+  })
+
+  it('counts the mirror URI cap in UTF-8 BYTES, not characters', async () => {
+    // 20 ASCII + 1,491 two-byte characters = 3,002 bytes in 1,511 characters.
+    const uri = `https://example.org/${'é'.repeat(1_491)}`
+    const plan = buildFileWriteGraph({
+      ...bytesInput,
+      mirrors: [{ uri, transportDefinition: TRANSPORT }],
+    })
+    const { ctx, sent } = makeMockChain({ gasOf: sepoliaLike })
+    const err = await submitWriteTier1(plan, {
+      ...withCeiling(ctx),
+      maxMirrorUriBytes: 3_000,
+    }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/3002-byte URI/)
+    expect(sent).toHaveLength(0)
+  })
+
   it('without a ceiling notSentRefs is always empty (the layer goes whole)', async () => {
     const plan = buildFileWriteGraph(bytesInput)
     const err = await submitWriteTier1(plan, makeMockChain({ revertOnCall: 2 }).ctx).catch((e) => e)
@@ -1901,6 +2007,7 @@ describe('submitWriteTier1 — per-chain gas ceiling (maxBatchGas, ADR-0024)', (
       'anchor:contentHash',
       'anchor:size',
     ])
+    expect(w.notSentRefs).toEqual(['prop:contentType', 'prop:contentHash', 'prop:size'])
     expect(w.cause).toBe(drift)
   })
 

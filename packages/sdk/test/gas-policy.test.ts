@@ -57,8 +57,11 @@ describe('resolveGasPolicy', () => {
       { maxBatchGas: 1n, maxChunkBytes: 1, maxMirrorUriBytes: 0 },
       { maxBatchGas: 1n, maxChunkBytes: 1, maxMirrorUriBytes: 2.5 },
       { maxBatchGas: 1n, maxChunkBytes: 1, maxMirrorUriBytes: '3000' },
+      // Under 256 the SDK's own ~60-byte web3:// on-chain mirror could be refused AFTER
+      // its storage deploys were paid for.
+      { maxBatchGas: 1n, maxChunkBytes: 1, maxMirrorUriBytes: 255 },
     ]
-    for (const b of bad) {
+    for (const b of [...bad, null, 15_000_000n, 'sepolia', true]) {
       expect(() => resolveGasPolicy(1, b as never)).toThrowError(
         expect.objectContaining({ code: 'InvalidArgument' }),
       )
@@ -167,15 +170,50 @@ describe('client wiring — write.gasPolicy and the built-in table', () => {
     expect(provider.callCount('eth_sendTransaction')).toBe(0)
   })
 
-  it('Sepolia under the ceiling: estimates FROM the signer, and sends no gas field', async () => {
+  it('Sepolia: estimates FROM the signer and sends the estimate + 20% as the gas limit', async () => {
     const { efs, provider } = client(11155111, 1_000_000n)
     await efs.lists.create(LIST).catch((e) => e)
     const estimate = provider.calls.find((c) => c.method === 'eth_estimateGas')
     expect((estimate?.params[0] as { from?: string }).from?.toLowerCase()).toBe(A(0xbee))
+    const sends = provider.calls.filter((c) => c.method === 'eth_sendTransaction')
+    expect(sends).toHaveLength(1)
+    // A site-supplied limit: the wallet sends it as given instead of padding its own.
+    expect(BigInt((sends[0]?.params[0] as { gas?: string }).gas ?? '0x0')).toBe(1_200_000n)
+  })
+
+  it('Sepolia: a batch estimated near the ceiling is sent with exactly 2^24, never more', async () => {
+    const { efs, provider } = client(11155111, 14_500_000n)
+    await efs.lists.create(LIST).catch((e) => e)
     const send = provider.calls.find((c) => c.method === 'eth_sendTransaction')
-    expect(send).toBeDefined()
-    // The estimate never becomes the tx's gas limit: the wallet estimates as usual.
-    expect((send?.params[0] as { gas?: string }).gas).toBeUndefined()
+    expect(BigInt((send?.params[0] as { gas?: string }).gas ?? '0x0')).toBe(16_777_216n)
+  })
+
+  it('no policy (gasPolicy: false, or a chain without an entry) ⇒ no gas field is sent', async () => {
+    for (const { efs, provider } of [
+      client(11155111, 1_000_000n, { gasPolicy: false }),
+      client(31337, 1_000_000n),
+    ]) {
+      await efs.lists.create(LIST).catch((e) => e)
+      const send = provider.calls.find((c) => c.method === 'eth_sendTransaction')
+      expect(send).toBeDefined()
+      expect((send?.params[0] as { gas?: string }).gas).toBeUndefined()
+    }
+  })
+
+  it('Sepolia: mirrors.add refuses a 3,001-byte URI before any send (the wiring, not just the submitter)', async () => {
+    const { efs, provider } = client(11155111, 1_000_000n)
+    const mirrors = (
+      efs as unknown as {
+        mirrors: { add(d: Hex, o: { uri: string; transport: Hex }): Promise<unknown> }
+      }
+    ).mirrors
+    const uri = `https://example.org/${'x'.repeat(2_981)}`
+    expect(new TextEncoder().encode(uri).length).toBe(3_001)
+    const err = await mirrors.add(U(0xda7a), { uri, transport: U(0x7a) }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/3001-byte URI, over this chain's 3000-byte/)
+    expect(provider.callCount('eth_sendTransaction')).toBe(0)
+    expect(provider.callCount('eth_estimateGas')).toBe(0)
   })
 
   it('a malformed write.gasPolicy fails at client creation, not at the first write', () => {

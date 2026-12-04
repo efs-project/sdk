@@ -82,8 +82,9 @@
  */
 
 import type { Address, Hex, Log, TransactionReceipt } from 'viem'
-import { decodeAbiParameters, parseEventLogs } from 'viem'
+import { BaseError, ContractFunctionRevertedError, decodeAbiParameters, parseEventLogs } from 'viem'
 import { resolveAnchorAbi } from '../chain/abi/indexer.js'
+import { policyGasLimit } from '../chain/gas-policy.js'
 import { easAbi, getAttestationAbi } from '../eas/abi.js'
 import { buildMultiAttest } from '../eas/attest.js'
 import { SchemaEncoder } from '../eas/schema-encoder.js'
@@ -138,6 +139,8 @@ export interface SubmitWalletClient {
       }[],
     ]
     value: bigint
+    /** Sent only under a gas policy (ADR-0024): the part's estimate + 20%, at most 2^24. */
+    gas?: bigint
     account?: unknown
     chain?: unknown
   }): Promise<Hex>
@@ -1389,7 +1392,12 @@ async function leadingPartUnderCeiling(
   lookup: RefMap,
   ceiling: bigint,
   ctx: SubmitContext,
-): Promise<{ requests: ReturnType<typeof buildLayerRequests>['requests']; flatRefs: string[] }> {
+): Promise<{
+  requests: ReturnType<typeof buildLayerRequests>['requests']
+  flatRefs: string[]
+  /** The part's own estimate — the basis of the explicit gas limit it is sent with. */
+  gas: bigint
+}> {
   let part = remainder
   const refsOf = (atts: readonly PlannedAttestation[]) => atts.map((a) => a.ref)
   if (ctx.publicClient.estimateContractGas === undefined) {
@@ -1422,19 +1430,24 @@ async function leadingPartUnderCeiling(
         account,
       })
     } catch (cause) {
-      // A revert with evidence is the batch's own outcome: halving cannot fix it,
-      // and the caller reports it as the revert (or rebinds a raced slot).
-      if (classifyError(cause).code === 'ContractReverted') throw new GasEstimateReverted(cause)
-      // Any other failure may be the node refusing to estimate a batch this big
-      // (geth's RPC gas cap, a node that caps estimates at 2^24): halve and try
-      // again. Only a single attestation that cannot be estimated stops the write.
+      const reverted = classifyError(cause).code === 'ContractReverted'
+      // A revert that NAMES a reason (a custom error, a reason string, ABI revert data)
+      // is the batch's own outcome: halving cannot fix it, and the caller reports it as
+      // the revert (or rebinds a raced slot).
+      if (reverted && revertNamesAReason(cause)) throw new GasEstimateReverted(cause)
+      // Anything else may be the node refusing to estimate a batch this big: geth's RPC
+      // gas cap, a node capping estimates at 2^24 — or such a cap hit inside a resolver
+      // call, which reverts the EAS call with EMPTY data. Halve and try again. Only a
+      // single attestation that cannot be estimated stops the write: a bare revert is
+      // then reported as the revert, anything else as GasEstimateFailed.
       if (part.length === 1 && only !== undefined) {
+        if (reverted) throw new GasEstimateReverted(cause)
         throw new GasEstimateFailed(built.flatRefs, 'the estimate call failed', cause)
       }
       part = part.slice(0, Math.ceil(part.length / 2))
       continue
     }
-    if (gas <= ceiling) return built
+    if (gas <= ceiling) return { ...built, gas }
     if (part.length === 1 && only !== undefined)
       throw new GasCeilingExceeded(only.ref, gas, ceiling)
     part = part.slice(0, Math.ceil(part.length / 2))
@@ -1453,14 +1466,44 @@ function assertMirrorUrisUnderPolicy(plan: FileWriteGraph, maxBytes: number | un
     } catch {
       continue // not a well-formed MIRROR: MirrorResolver refuses it at its layer anyway
     }
-    const bytes = new TextEncoder().encode(uri).length
-    if (bytes > maxBytes) {
-      throw new EfsError(
-        `EFS write: mirror '${att.ref}' has a ${bytes}-byte URI, over this chain's ${maxBytes}-byte limit — one MIRROR that long needs more gas than one transaction may use here, and it cannot be split. Nothing was sent. Use a shorter URI (e.g. a content-addressed \`ipfs://\` / \`ar://\` reference), or store the bytes on-chain instead of in a \`data:\` URI.`,
-        { code: 'InvalidArgument' },
-      )
-    }
+    assertMirrorUriUnderGasPolicy(uri, maxBytes, `mirror '${att.ref}'`)
   }
+}
+
+/**
+ * One mirror URI against a gas policy's `maxMirrorUriBytes` (UTF-8 bytes; ADR-0024).
+ * `fs.write` runs it on caller-supplied mirrors before any read or storage deploy; the
+ * submitter runs it on every planned MIRROR before layer 1.
+ *
+ * @throws {EfsError} `InvalidArgument` when the URI is over the limit.
+ */
+export function assertMirrorUriUnderGasPolicy(
+  uri: string,
+  maxBytes: number | undefined,
+  what = 'a mirror',
+): void {
+  if (maxBytes === undefined) return
+  const bytes = new TextEncoder().encode(uri).length
+  if (bytes > maxBytes) {
+    throw new EfsError(
+      `EFS write: ${what} has a ${bytes}-byte URI, over this chain's ${maxBytes}-byte limit — one MIRROR that long needs more gas than one transaction may use here, and it cannot be split. Nothing was sent. Use a shorter URI (e.g. a content-addressed \`ipfs://\` / \`ar://\` reference), or store the bytes on-chain instead of in a \`data:\` URI.`,
+      { code: 'InvalidArgument' },
+    )
+  }
+}
+
+/** Does a classified revert NAME a reason — a decoded custom error, an `Error(string)`
+ * reason, or ABI-shaped revert data? A bare revert (empty data) does not: it is also what
+ * a resolver call running out of gas under a node's estimate cap looks like. */
+function revertNamesAReason(cause: unknown): boolean {
+  const revert =
+    cause instanceof BaseError
+      ? cause.walk((e) => e instanceof ContractFunctionRevertedError)
+      : undefined
+  if (!(revert instanceof ContractFunctionRevertedError)) return true // evidence was text/code
+  if (revert.data !== undefined || revert.reason !== undefined) return true
+  const raw: unknown = revert.raw
+  return typeof raw === 'string' && raw.length >= 10 // a 4-byte selector at least
 }
 
 /** Internal: a batch's gas estimate REVERTED with evidence. Carries the revert as
@@ -1501,6 +1544,9 @@ export async function submitLayeredTier1(
   // state to the gates, switch back, and pass the per-layer assertion at
   // broadcast — a plan approved with foreign proofs. Only plans that carry a
   // gate stamp pay the extra assertion.
+  // Pure, so it runs before the boundary gates' reads: a MIRROR URI too long for the
+  // chain's gas policy is refused before anything is read or sent.
+  assertMirrorUrisUnderPolicy(plan, ctx.maxMirrorUriBytes)
   if (
     plan.hardlink ||
     plan.existingAnchorUID !== undefined ||
@@ -1518,7 +1564,6 @@ export async function submitLayeredTier1(
   await assertOverviewTagDefinition(plan, ctx)
   // Pure structural check — costs nothing, so it runs for EVERY plan.
   assertPlanRefsResolvable(plan)
-  assertMirrorUrisUnderPolicy(plan, ctx.maxMirrorUriBytes)
   const maxBatchGas = ctx.maxBatchGas
   if (maxBatchGas !== undefined && (typeof maxBatchGas !== 'bigint' || maxBatchGas <= 0n)) {
     // A zero/negative ceiling would refuse every attestation; a non-bigint would
@@ -1582,6 +1627,10 @@ export async function submitLayeredTier1(
       // Under a gas ceiling, the rest of the remainder after the part sent below:
       // every failure after the split names it, so a recovery cannot miss it.
       let notSentRefs: readonly string[] = []
+      // Under a gas ceiling, the sent part's estimate: it goes to the wallet as an
+      // explicit limit (estimate + 20%, at most 2^24), so a wallet cannot pad it past
+      // what it will send. Undefined without a ceiling: the wallet estimates as before.
+      let partGas: bigint | undefined
 
       // Cancellation boundary: bail BEFORE sending this layer's irreversible multiAttest (never
       // mid-flight — a tx already broadcast can't be unsent). Once an earlier layer has landed
@@ -1656,6 +1705,7 @@ export async function submitLayeredTier1(
         }
         requests = part.requests
         flatRefs = part.flatRefs
+        partGas = part.gas
         const inPart = new Set(flatRefs)
         notSentRefs = layerAtts.map((a) => a.ref).filter((ref) => !inPart.has(ref))
         // The estimates took round trips: re-run the cancellation and chain guards so
@@ -1688,6 +1738,7 @@ export async function submitLayeredTier1(
           functionName: call.functionName,
           args: call.args,
           value: call.value,
+          ...(partGas !== undefined ? { gas: policyGasLimit(partGas) } : {}),
           ...(ctx.account !== undefined ? { account: ctx.account } : {}),
           ...(ctx.chain !== undefined ? { chain: ctx.chain } : {}),
         })
