@@ -624,7 +624,9 @@ export async function fetchVerified(
           uri: safeUri,
           url: label,
           scheme: resolved.scheme,
-          reason: errMsg(err),
+          // A fetch implementation may quote the URL it was given: keep the
+          // gateway's base path (possibly a secret) out of the reason too.
+          reason: errMsg(err).split(url.href).join(label),
         })
         // Sequential failover - try the next gateway / mirror.
       }

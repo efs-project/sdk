@@ -172,7 +172,7 @@ export function parseBzzLocator(uri: string): BzzLocator | undefined {
  * an optional base path, and no credentials, query or fragment. Plaintext `http:`
  * is accepted here and refused per request unless `allowInsecureHttp` is set,
  * like the other gateway lists. The message never echoes the value: a gateway
- * URL can carry a secret.
+ * URL can carry a secret (attempt records elide the base path for the same reason).
  */
 export function parseSwarmGateway(value: unknown): URL {
   if (typeof value !== 'string')
@@ -272,7 +272,8 @@ export type ResolvedTransport = {
 }
 
 /** One candidate of {@link ResolvedTransport.candidates}: a URL to fetch with its
- * log-safe `label`, or the `error` that skipped one gateway. */
+ * log-safe `label` (a gateway's base path elided, as `https://gw.example/…/bzz/…`),
+ * or the `error` that skipped one gateway. */
 export type GatewayCandidate =
   | { url: URL; label: string; error?: undefined }
   | { url?: undefined; label: string; error: string }
@@ -420,9 +421,33 @@ function buildGatewayUrl(
 }
 
 /**
- * Expand a gateway list into {@link GatewayCandidate}s, one per entry. A gateway the
- * builder refuses costs only itself: it becomes an `error` candidate naming the
- * option and position (`ipfsGateways[1]`), so the other gateways are still tried.
+ * The log-safe form of a gateway URL: its origin, `/…` in place of any base path,
+ * then the content part (`https://bee.example/…/bzz/<ref>/docs/a.md`). A base path
+ * may hold a secret (`https://bee.example/<api key>/`), so it never reaches an
+ * attempt record or an error message.
+ */
+function gatewayLabel(url: URL, base: string): string {
+  const elided = base === '' ? '' : '/…'
+  return summarizeUri(`${url.origin}${elided}${url.pathname.slice(base.length)}${url.search}`)
+}
+
+/** The label of a gateway entry that could not be built: its origin when it has one
+ * (`https://gw.example/…`), else only its option and position. Never the value. */
+function refusedGatewayLabel(gateway: unknown, position: string): string {
+  try {
+    const url = new URL(gateway as string)
+    if (url.origin !== 'null') return summarizeUri(`${url.origin}/…`)
+  } catch {
+    // Not a URL: name it by position only.
+  }
+  return position
+}
+
+/**
+ * Expand a gateway list into {@link GatewayCandidate}s, one per entry, each with a
+ * log-safe label (see {@link gatewayLabel}). A gateway the builder refuses costs only
+ * itself: it becomes an `error` candidate naming the option and position
+ * (`ipfsGateways[1]`), so the other gateways are still tried.
  */
 function gatewayCandidates(
   option: 'ipfsGateways' | 'arweaveGateways' | 'swarmGateways',
@@ -432,11 +457,15 @@ function gatewayCandidates(
   return gateways.map((gateway, i): GatewayCandidate => {
     try {
       if (typeof gateway !== 'string') throw new GatewayRefused('not a URL string')
-      const { url } = build(gateway)
-      return { url, label: summarizeUri(url.href) }
+      const { url, base } = build(gateway)
+      return { url, label: gatewayLabel(url, base) }
     } catch (err) {
       if (!(err instanceof GatewayRefused)) throw err
-      return { label: `${option}[${i}]`, error: `${option}[${i}] skipped: ${err.message}` }
+      const position = `${option}[${i}]`
+      return {
+        label: refusedGatewayLabel(gateway, position),
+        error: `${position} skipped: ${err.message}`,
+      }
     }
   })
 }

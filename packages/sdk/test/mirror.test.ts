@@ -261,7 +261,7 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
         expect(second.verification).toBe('matches-author')
         expect(second.attempts).toEqual([
           expect.objectContaining({
-            url: `${option}[0]`,
+            url: bad.startsWith('https:') ? 'https://gw.example/…' : `${option}[0]`,
             reason: expect.stringMatching(new RegExp(`^${option}\\[0\\] skipped: `)),
           }),
         ])
@@ -285,13 +285,64 @@ describe('resolveTransport - URI parsing (TRANSPORT allowlist)', () => {
       const candidates = resolved.candidates({ swarmGateways: ['https://good.example', bad] })
       expect(candidates[0]?.url?.href).toBe(`https://good.example/bzz/${REF}/`)
       expect(candidates[1]).toEqual({
-        label: 'swarmGateways[1]',
+        label: 'https://gw.example/…',
         error: expect.stringMatching(/^swarmGateways\[1\] skipped: .*base path/),
       })
       // httpUrls keeps its all-or-nothing contract, naming the gateway, not the mirror.
       expect(() => resolved.httpUrls({ swarmGateways: ['https://good.example', bad] })).toThrow(
         /swarmGateways\[1\] skipped/,
       )
+    }
+  })
+
+  // A secret in a gateway BASE PATH is allowed (some gateways key on it), so it must
+  // never reach an attempt record or an error message: the origin, `/…` and the
+  // content part identify the attempt.
+  it('elides a gateway base path (a possible secret) from attempts and errors', async () => {
+    const cid = 'bafytest'
+    const txid = `${'a'.repeat(42)}A`
+    const cases = [
+      { mirror: `bzz://${REF}/docs/a.md`, option: 'swarmGateways', part: `/bzz/${REF}/docs/a.md` },
+      { mirror: `ipfs://${cid}`, option: 'ipfsGateways', part: `/ipfs/${cid}` },
+      { mirror: `ar://${txid}`, option: 'arweaveGateways', part: `/${txid}` },
+    ] as const
+    const failures: [string, typeof fetch][] = [
+      ['an HTTP error', (async () => new Response('down', { status: 503 })) as typeof fetch],
+      [
+        'a fetch that quotes the URL',
+        (async (url: string) => {
+          throw new Error(`connect failed for ${url}`)
+        }) as typeof fetch,
+      ],
+    ]
+    for (const { mirror, option, part } of cases) {
+      for (const [, fetchImpl] of failures) {
+        const err = (await fetchVerified([mirror], hashContent(enc('ok')), {
+          [option]: ['https://bee.example/sk_SECRET123/', 'https://plain.example'],
+          fetchImpl,
+        }).catch((e: Error) => e)) as AllMirrorsFailedError
+        expect(err).toBeInstanceOf(AllMirrorsFailedError)
+        expect(String(err)).not.toContain('sk_SECRET123')
+        expect(JSON.stringify(err.attempts)).not.toContain('sk_SECRET123')
+        expect(err.attempts.map((a) => a.url)).toEqual([
+          `https://bee.example/…${part}`,
+          `https://plain.example${part}`,
+        ])
+        expect(String(err)).toContain('https://bee.example/…')
+      }
+      // A mismatch attempt (recorded before a later gateway verifies) is elided too.
+      const out = await fetchVerified([mirror], hashContent(enc('ok')), {
+        [option]: ['https://bee.example/sk_SECRET123', 'https://plain.example'],
+        fetchImpl: (async (url: string) =>
+          new Response(url.includes('SECRET') ? 'evil' : 'ok')) as typeof fetch,
+      })
+      expect(out.verification).toBe('matches-author')
+      expect(out.attempts).toEqual([
+        expect.objectContaining({
+          url: `https://bee.example/…${part}`,
+          reason: expect.stringContaining('mismatch'),
+        }),
+      ])
     }
   })
 

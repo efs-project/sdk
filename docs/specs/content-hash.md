@@ -114,8 +114,10 @@ const bytes = await efs.fs.readBytes('/docs/readme.txt', {
   are third parties that see what you read and from where.
 - Gateway URLs may carry a base path (`https://gw.example/bee`); credentials, a query, a
   fragment or a base path starting with `//` (or `\`) are refused before any request, as
-  `InvalidArgument`. A local node over `http://localhost:1633` needs `allowInsecureHttp`
-  and `allowPrivateHosts`.
+  `InvalidArgument`. A base path may hold a secret, so attempt records and errors show a
+  gateway (of any list) as its origin, `/…` and the content part
+  (`https://gw.example/…/bzz/<ref>/`). A local node over `http://localhost:1633` needs
+  `allowInsecureHttp` and `allowPrivateHosts`.
 - `transports` restricts **and** orders the mirrors tried: `transports: ['bzz']` (or
   `['swarm']`) reads ONLY Swarm mirrors. To prefer Swarm without dropping the others,
   list them too, e.g. `['bzz', 'web3', 'ipfs', 'https']`, or leave it unset.
