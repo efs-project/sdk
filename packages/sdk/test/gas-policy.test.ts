@@ -20,7 +20,11 @@ import { createMockProvider } from './helpers/mock-eip1193.js'
 
 describe('resolveGasPolicy', () => {
   it('Sepolia has the Explorer numbers (contracts PR #72)', () => {
-    expect(resolveGasPolicy(11155111)).toEqual({ maxBatchGas: 15_000_000n, maxChunkBytes: 9_400 })
+    expect(resolveGasPolicy(11155111)).toEqual({
+      maxBatchGas: 15_000_000n,
+      maxChunkBytes: 9_400,
+      maxMirrorUriBytes: 3_000,
+    })
     // Every ceiling leaves room under 2^24 for estimate drift.
     expect((GAS_POLICIES[11155111]?.maxBatchGas ?? 0n) < 2n ** 24n).toBe(true)
   })
@@ -38,6 +42,8 @@ describe('resolveGasPolicy', () => {
     const custom = { maxBatchGas: 10_000_000n, maxChunkBytes: 4_000 }
     expect(resolveGasPolicy(11155111, custom)).toEqual(custom)
     expect(resolveGasPolicy(31337, custom)).toEqual(custom)
+    const withUri = { ...custom, maxMirrorUriBytes: 500 }
+    expect(resolveGasPolicy(31337, withUri)).toEqual(withUri)
   })
 
   it('refuses a malformed override (InvalidArgument)', () => {
@@ -48,6 +54,9 @@ describe('resolveGasPolicy', () => {
       { maxBatchGas: 1n, maxChunkBytes: 0 },
       { maxBatchGas: 1n, maxChunkBytes: 1.5 },
       { maxBatchGas: 1n, maxChunkBytes: Number.NaN },
+      { maxBatchGas: 1n, maxChunkBytes: 1, maxMirrorUriBytes: 0 },
+      { maxBatchGas: 1n, maxChunkBytes: 1, maxMirrorUriBytes: 2.5 },
+      { maxBatchGas: 1n, maxChunkBytes: 1, maxMirrorUriBytes: '3000' },
     ]
     for (const b of bad) {
       expect(() => resolveGasPolicy(1, b as never)).toThrowError(
@@ -156,6 +165,23 @@ describe('client wiring — write.gasPolicy and the built-in table', () => {
     expect((err as WriteNotSentError).cause).toBeInstanceOf(GasCeilingExceeded)
     expect(((err as WriteNotSentError).cause as GasCeilingExceeded).ceiling).toBe(15_000_000n)
     expect(provider.callCount('eth_sendTransaction')).toBe(0)
+  })
+
+  it('Sepolia under the ceiling: estimates FROM the signer, and sends no gas field', async () => {
+    const { efs, provider } = client(11155111, 1_000_000n)
+    await efs.lists.create(LIST).catch((e) => e)
+    const estimate = provider.calls.find((c) => c.method === 'eth_estimateGas')
+    expect((estimate?.params[0] as { from?: string }).from?.toLowerCase()).toBe(A(0xbee))
+    const send = provider.calls.find((c) => c.method === 'eth_sendTransaction')
+    expect(send).toBeDefined()
+    // The estimate never becomes the tx's gas limit: the wallet estimates as usual.
+    expect((send?.params[0] as { gas?: string }).gas).toBeUndefined()
+  })
+
+  it('a malformed write.gasPolicy fails at client creation, not at the first write', () => {
+    expect(() =>
+      client(31337, 1n, { gasPolicy: { maxBatchGas: 0n, maxChunkBytes: 9_400 } }),
+    ).toThrowError(expect.objectContaining({ code: 'InvalidArgument' }))
   })
 
   it('Sepolia with write.gasPolicy: false ⇒ no ceiling, the send is attempted', async () => {

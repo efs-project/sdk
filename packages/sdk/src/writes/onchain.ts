@@ -85,7 +85,7 @@ export class PayloadTooLarge extends EfsError {
     const hint =
       chainChunkLimit !== undefined && bytes > chainChunkLimit
         ? `This chain caps an on-chain chunk at ${chainChunkLimit} bytes per transaction and the SDK writes one chunk, so \`{ storage: "onchain" }\` cannot store it either — pass \`mirrors: ["ipfs://…"]\` (or another off-chain URI) to host the bytes yourself.`
-        : `Pass \`mirrors: ["ipfs://…"]\` (or another off-chain URI) to host the bytes yourself, or \`{ storage: "onchain" }\` to force on-chain storage (single-chunk only, ~24 KB max).`
+        : `Pass \`mirrors: ["ipfs://…"]\` (or another off-chain URI) to host the bytes yourself, or \`{ storage: "onchain" }\` to force on-chain storage (single-chunk only, ${chainChunkLimit !== undefined ? `${chainChunkLimit} bytes max on this chain` : '~24 KB max'}).`
     super(
       `EFS write: content is ${bytes} bytes, over the ${limit}-byte on-chain auto-store cap. ${hint}`,
       { code: 'PayloadTooLarge' },

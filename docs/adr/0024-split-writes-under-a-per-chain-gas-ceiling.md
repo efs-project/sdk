@@ -2,7 +2,7 @@
 
 **Status:** Proposed — held until the MetaMask 2^24 check
 **Date:** 2026-12-04
-**Related:** contracts draft PR #72 (the v1 Explorer's same fallback, `packages/nextjs/lib/efs/gasPolicy.ts` + `submitLayered.ts`), the gas survey on live Sepolia (`scripts/gas-survey/RESULTS.md` on the gas-survey branch), ADR-0013 (single-chunk on-chain store), ADR-0007 (error model)
+**Related:** cross-repo parity with contracts draft PR #72 (a planning-vault `Decisions.md` line linking #72 and this ADR is proposed to the PM; the SDK-only parts are this ADR); contracts draft PR #72 (the v1 Explorer's same fallback, `packages/nextjs/lib/efs/gasPolicy.ts` + `submitLayered.ts`), the gas survey on live Sepolia (`scripts/gas-survey/RESULTS.md` on the gas-survey branch), ADR-0013 (single-chunk on-chain store), ADR-0007 (error model)
 
 ## Context
 
@@ -15,19 +15,20 @@ Measured on live Sepolia (read-only `eth_simulateV1`, nothing sent; every fork `
 3. **Long mirror URIs.** Each 32 B of attestation data adds ~111.5k, so a URI over ~64–96 B pushes the same layer over (a Swarm gateway URL, a long https URL).
 4. **Five or more visibility TAGs in one layer** (`createParents` with ≥ 5 new folders): 5 TAGs = 19.37M, ~3.86M each.
 
-The 4-PIN layer is 15.57M (fits). No standalone verb comes close (the largest is 4.37M).
+The 4-PIN layer is 15.57M: under 2^24, but over the 15M ceiling below, so under the policy it goes as 2 + 2. No standalone verb comes close (the largest is 4.37M).
 
-The v1 Explorer has the same problem and a held fix (contracts PR #72). The SDK must fall back the same way, so both clients make the same transactions.
+The v1 Explorer has the same problem and a held fix (contracts PR #72). The SDK must fall back the same way, so both clients reach the same end state on chain under the same limits (the parts themselves differ slightly; see Alternatives).
 
 ## Decision
 
 Held on branch `feat/sepolia-gas-split`, merged only if the MetaMask check shows a 2^24 clamp:
 
-1. **A per-chain gas policy** (`chain/gas-policy.ts`): `EfsGasPolicy = { maxBatchGas: bigint; maxChunkBytes: number }`, a built-in table with one entry — Sepolia `{ 15_000_000n, 9_400 }`, #72's numbers — and `resolveGasPolicy(chainId, override)`. Client config `write.gasPolicy`: omitted = the table, `false` = off, an object = replaces the entry. **A chain without an entry behaves exactly as before**: no estimate calls, no new limits.
+1. **A per-chain gas policy** (`chain/gas-policy.ts`): `EfsGasPolicy = { maxBatchGas: bigint; maxChunkBytes: number; maxMirrorUriBytes?: number }`, a built-in table with one entry — Sepolia `{ 15_000_000n, 9_400, 3_000 }`, #72's ceiling and chunk size — and `resolveGasPolicy(chainId, override)`. Client config `write.gasPolicy`: omitted = the table, `false` = off, an object = replaces the entry (a malformed object fails at client creation). **A chain without an entry behaves exactly as before**: no estimate calls, no new limits.
 2. **Split a layer's `multiAttest` under `maxBatchGas`** (`submitLayeredTier1`). The layer's records are put in EAS emission order (the schema grouping `buildLayerRequests` uses) with the file's placement PIN forced last. The submitter estimates the remainder's `multiAttest` (`estimateContractGas`, as the signing account) and, while it is over, keeps its first half (`ceil(n/2)`) down to one record; it sends that part through the unchanged send/receipt/failure path (modes a, a′, b, c, d; abort and chain guards right before each send; slot-race retry), records its UIDs, and repeats on what is left. Each part yields its own `LayerResult` and `onLayer` call with the same `layer` number. The estimate is never passed as a `gas` field.
-3. **Fail closed before sending.** A missing `estimateContractGas`, an unresolvable signing account, a failed estimate, or one record over the ceiling throws `WriteNotSentError` (with the landed map) before anything more in that layer is sent, with a typed cause: `GasEstimateFailed` or `GasCeilingExceeded` (`ref`, `estimate`, `ceiling`). An estimate that reverts because a planned anchor slot was just claimed takes the existing slot-race path (rebind, retry).
-4. **Cap the on-chain chunk.** With a policy the auto-store limit is `min(write.onchainAutoLimit ?? 16 KiB, maxChunkBytes)`, and an explicit `{ storage: 'onchain' }` over `maxChunkBytes` throws `MultiChunkUnsupported` (`limitSource: 'gas-policy'`) before any deploy. The SDK still writes one chunk.
-5. **No inline `data:` cap.** #72 also caps inline `data:` uploads at 1,024 B. The SDK never writes a `data:` mirror itself (the only `data:` handling in `src/` is the reader, the URI validator and redaction), so the cap has nothing to apply to. A caller who passes a long `data:` URI in `mirrors` gets `GasCeilingExceeded` at its MIRROR layer.
+3. **Fail closed before sending.** A missing `estimateContractGas`, an unresolvable signing account, a single record whose estimate fails, or one record over the ceiling throws `WriteNotSentError` (with the landed map) before anything more in that layer is sent, with a typed cause: `GasEstimateFailed` or `GasCeilingExceeded` (`ref`, `estimate`, `ceiling`). An estimate of several records that fails **without** revert evidence is halved like an over-ceiling one: some nodes refuse to estimate above their own cap (geth's RPC gas cap; possibly a node capping at 2^24) instead of returning a number. An estimate that reverts **with** evidence is not halved: if a planned anchor slot was just claimed it takes the existing slot-race path (rebind, retry), otherwise the revert itself is the `WriteNotSentError` cause, as on the no-policy path.
+4. **Name what was not sent.** When a layer goes in parts, every write error after the split (`WriteNotSentError`, `WriteSendUnknownError`, `WriteRevertedError`, `WriteUidsUnknownError`) carries `notSentRefs`: the rest of the layer after the failed part. `failedRefs` / `refs` / `mintedRefs` name only the part's transaction, so without it a recovery that resends the failed part would miss, for example, the placement PIN and leave the file confirmed but unplaced. Empty when a layer goes whole (every chain without a policy).
+5. **Cap the on-chain chunk.** With a policy the auto-store limit is `min(write.onchainAutoLimit ?? 16 KiB, maxChunkBytes)`, and an explicit `{ storage: 'onchain' }` over `maxChunkBytes` throws `MultiChunkUnsupported` (`limitSource: 'gas-policy'`) before any deploy. The SDK still writes one chunk.
+6. **Cap mirror URIs, before the first transaction.** One MIRROR cannot be split, and each 32 B of URI is a new storage slot, so a long URI is over the ceiling on its own. Under a policy with `maxMirrorUriBytes`, the submitter checks every MIRROR in the plan before layer 1 and refuses (`InvalidArgument`, nothing sent) rather than finding out at the MIRROR layer after the DATA has landed. Sepolia's 3,000 B comes from #72's live MIRROR measurements (~8.1M at a ~1,368-byte `data:` URI, ~13.0M at ~2,732 bytes: ~3,600 gas per byte, 15M at ~3,290 B), leaving ~1M for first-write storage and drift. #72 caps inline `data:` uploads at 1,024 file bytes instead: the Explorer makes those URIs itself, while the SDK never writes a `data:` mirror on its own, so the SDK caps what a caller passes.
 
 ## Consequences
 
@@ -37,8 +38,10 @@ Held on branch `feat/sepolia-gas-split`, merged only if the MetaMask check shows
 - A layer sent in parts is no longer atomic. The placement PIN is in the last part, so a failure mid-layer never leaves a reachable file without its contentType/contentHash/size bindings; the `landed` map of the error carries the earlier parts.
 - Under a policy every batch costs one or more extra `eth_estimateGas` round trips, including single-record standalone verbs.
 - The numbers are fixed in the table, not measured at write time. If Sepolia's prices change, or the devnet moves to them, the entry needs re-measuring (or the devnet an entry).
-- Not covered: a single MIRROR whose URI is several KB is over the ceiling and cannot be split. In `fs.write` it is refused only at the MIRROR layer, after the DATA layer has mined (a partial write with the landed map); `mirrors.add` refuses it before sending.
-- Public API: additive (new types, errors, error codes, config key, optional context fields) — a minor changeset.
+- Not covered: raw `efs.eas.*` calls (the caller builds the batch; no estimate, no split), and the chunk-manager deploy (no estimate; bounded only by the single-chunk byte cap, and its size does not grow with content).
+- **The 15M ceiling assumes the wallet clamps its own padding.** MetaMask pads its estimate (about 1.5×, capped at 90% of the block gas limit), so a 15M batch can get a ~22.5M gas limit. If MetaMask clamps that to 2^24, 15M works; if it rejects instead, the ceiling must be about 11M or less. The held MetaMask check must therefore send one batch of about 15M, not only one above 2^24. #72 uses the same number and has the same dependency.
+- **Local-key signers get the policy too.** A script signing with a local key can sign any gas limit, yet on Sepolia it pays +2 transactions and the 9,400 B on-chain limit. Kept on by default so every SDK client on a chain behaves the same, and so a script's writes match what a wallet user's would; a script that wants single-transaction layers passes `write.gasPolicy: false`. (Applying the built-in entry only to `json-rpc` accounts was considered; it would make the same call produce different transactions depending on the signer.)
+- Public API: additive (new types, errors, error codes, config key, optional context fields, `notSentRefs` on the four write errors) — a minor changeset.
 
 ## Alternatives considered
 

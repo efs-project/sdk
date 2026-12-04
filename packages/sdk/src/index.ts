@@ -756,6 +756,11 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
         'a pluggable signature verifier is a reserved seam (ADR-0014); ECDSA is assumed today.',
     })
   }
+  // A malformed `write.gasPolicy` override fails at creation, not at the first write
+  // (the chain id does not matter: an override object is checked the same everywhere).
+  if (config.write?.gasPolicy !== undefined && config.write.gasPolicy !== false) {
+    resolveGasPolicy(0, config.write.gasPolicy)
+  }
   const { publicClient, walletClient } = resolveClients(config)
   const override = config.deployments
   // Require a chain-bound public client at construction. The write/raw/eas paths resolve
@@ -857,22 +862,29 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
     ...(walletClient?.chain !== undefined ? { chain: walletClient.chain } : {}),
   })
 
-  // Build the edge/value submit context (TAG / PROPERTY / PIN writes) — the file
-  // write's chain/wallet plumbing plus the attester the receipt records. Built per
-  // call so a deployment override / account change is reflected. Only ever invoked
-  // on a write-capable client (the namespaces are wallet-gated below).
   // The deployment chain's write gas policy (ADR-0024): the built-in table, or the
-  // client's `write.gasPolicy` override (`false` turns it off). Resolved per write so
-  // a malformed override fails the write that would use it, before any tx.
+  // client's `write.gasPolicy` override (`false` turns it off). Resolved per write, as
+  // the deployment chain can differ per call; a malformed override already failed above.
   const gasPolicyFor = (chainId: number) => {
     const policy = resolveGasPolicy(chainId, config.write?.gasPolicy)
     return policy !== undefined ? { gasPolicy: policy } : {}
   }
   const gasCeilingFor = (chainId: number) => {
     const policy = resolveGasPolicy(chainId, config.write?.gasPolicy)
-    return policy !== undefined ? { maxBatchGas: policy.maxBatchGas } : {}
+    return policy !== undefined
+      ? {
+          maxBatchGas: policy.maxBatchGas,
+          ...(policy.maxMirrorUriBytes !== undefined
+            ? { maxMirrorUriBytes: policy.maxMirrorUriBytes }
+            : {}),
+        }
+      : {}
   }
 
+  // Build the edge/value submit context (TAG / PROPERTY / PIN writes) — the file
+  // write's chain/wallet plumbing plus the attester the receipt records. Built per
+  // call so a deployment override / account change is reflected. Only ever invoked
+  // on a write-capable client (the namespaces are wallet-gated below).
   const edgeSubmitContext = (): EdgeSubmitContext => {
     // A read-only client (no walletClient) still carries the edge-write methods at
     // runtime (the type hides them). Gate here — matching fs.write/eas — so they throw

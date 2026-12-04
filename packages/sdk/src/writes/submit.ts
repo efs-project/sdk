@@ -242,6 +242,13 @@ export interface SubmitContext {
    * Omitted ⇒ one `multiAttest` per layer and no estimate call (unchanged).
    */
   readonly maxBatchGas?: bigint
+  /**
+   * The chain gas policy's longest MIRROR URI in UTF-8 bytes (ADR-0024). Every
+   * MIRROR in the plan is checked against it before the FIRST layer is sent: a
+   * MIRROR over it could only fail as {@link GasCeilingExceeded} at its own layer,
+   * after the DATA it describes had landed. Omitted ⇒ no check.
+   */
+  readonly maxMirrorUriBytes?: number
 }
 
 /** What one layer's `multiAttest` produced. */
@@ -275,6 +282,13 @@ export interface Tier1WriteResult {
   readonly placementPinUID: Hex
 }
 
+/** The message tail naming the rest of a layer that went in parts and was not sent. */
+function notSentClause(notSentRefs: readonly string[]): string {
+  return notSentRefs.length === 0
+    ? ''
+    : ` The rest of this layer was NOT sent (${notSentRefs.length} attestation(s): ${notSentRefs.join(', ')}) — a recovery must send these too.`
+}
+
 /**
  * Raised when a layer's `multiAttest` was SENT (a `txHash` exists) but did not
  * land cleanly — either the receipt wait failed ({@link WriteRevertedError.mined}
@@ -286,7 +300,10 @@ export interface Tier1WriteResult {
  *
  * The partial-write boundary still holds: layers before {@link WriteRevertedError.layer}
  * already mined (their UIDs are in {@link WriteRevertedError.landed}); this layer and
- * all later ones did not (cleanly). The file is half-written.
+ * all later ones did not (cleanly). The file is half-written. Under a gas policy
+ * (ADR-0024) a layer can go in parts: then earlier parts of THIS layer are in
+ * `landed` too, `failedRefs` is the failed part, and the rest of the layer, never
+ * sent, is {@link WriteRevertedError.notSentRefs}.
  *
  * For a failure where NO tx was ever sent (the `writeContract` call itself threw —
  * user rejection, wallet RPC error, preflight), see {@link WriteNotSentError}:
@@ -304,9 +321,17 @@ export class WriteRevertedError extends EfsError {
   override name = 'WriteRevertedError'
   /** The DAG layer whose `multiAttest` was sent but did not land cleanly. */
   readonly layer: number
-  /** The refs that were in the failed layer (none of which is known to have minted). */
+  /** The refs in the transaction that failed (none of which is known to have minted):
+   * the whole layer, or, when the layer went in parts, the failed part only — see
+   * {@link WriteRevertedError.notSentRefs} for the rest of the layer. */
   readonly failedRefs: readonly string[]
-  /** The `ref → UID` table from layers that *did* land before the failure. */
+  /** Under a gas policy (ADR-0024) a layer can go in PARTS: the refs of THIS layer
+   * after the part that failed, which were NOT sent (they never minted). Empty when
+   * the layer went whole. Every LATER layer was not sent either. A recovery that
+   * resends only the failed part would leave these out (e.g. the placement PIN). */
+  readonly notSentRefs: readonly string[]
+  /** The `ref → UID` table from layers (and earlier parts of this layer) that *did*
+   * land before the failure. */
   readonly landed: RefMap
   /** The in-flight tx hash for the failed layer. Always present (a tx WAS sent) —
    * the reconciliation handle. (`WriteNotSentError` is the no-tx counterpart.) */
@@ -325,6 +350,7 @@ export class WriteRevertedError extends EfsError {
     txHash: Hex,
     mined: boolean,
     cause: unknown,
+    notSentRefs: readonly string[] = [],
   ) {
     const classified = classifyError(cause)
     const phase = mined
@@ -332,11 +358,12 @@ export class WriteRevertedError extends EfsError {
       : `sent but its receipt could not be confirmed (tx ${txHash} may still mine)`
     super(
       `EFS write failed at layer ${layer} — ${phase} (${failedRefs.length} attestation(s): ${failedRefs.join(', ')}). ` +
-        `${landed.size} attestation(s) from earlier layers (or earlier parts of this layer) already landed — the file is partially written.`,
+        `${landed.size} attestation(s) from earlier layers (or earlier parts of this layer) already landed — the file is partially written.${notSentClause(notSentRefs)}`,
       { code: 'PartialBatchFailure', cause, details: classified.shortMessage },
     )
     this.layer = layer
     this.failedRefs = failedRefs
+    this.notSentRefs = notSentRefs
     this.landed = landed
     this.txHash = txHash
     this.mined = mined
@@ -360,9 +387,16 @@ export class WriteUidsUnknownError extends EfsError {
   override name = 'WriteUidsUnknownError'
   /** The DAG layer that mined with unextractable logs. */
   readonly layer: number
-  /** The refs in the mined layer — every one EXISTS on-chain (UID unknown). */
+  /** The refs in the mined transaction — every one EXISTS on-chain (UID unknown):
+   * the whole layer, or the mined part when the layer went in parts. */
   readonly mintedRefs: readonly string[]
-  /** The `ref → UID` table from layers that landed BEFORE this one. */
+  /** Under a gas policy (ADR-0024) a layer can go in PARTS: the refs of THIS layer
+   * after the part that failed, which were NOT sent (they never minted). Empty when
+   * the layer went whole. Every LATER layer was not sent either. A recovery that
+   * resends only the failed part would leave these out (e.g. the placement PIN). */
+  readonly notSentRefs: readonly string[]
+  /** The `ref → UID` table from layers (and earlier parts of this layer) that landed
+   * BEFORE this transaction. */
   readonly landed: RefMap
   /** The MINED tx — the recovery handle (re-read its `Attested` logs). */
   readonly txHash: Hex
@@ -372,14 +406,16 @@ export class WriteUidsUnknownError extends EfsError {
     landed: RefMap,
     txHash: Hex,
     cause: unknown,
+    notSentRefs: readonly string[] = [],
   ) {
     const classified = classifyError(cause)
     super(
-      `EFS write layer ${layer} MINED successfully (tx ${txHash}) but its Attested logs could not be extracted — all ${mintedRefs.length} attestation(s) in the layer (${mintedRefs.join(', ')}) EXIST on-chain with unknown UIDs. Do NOT resend the layer or retry the write (either would duplicate them); recover the UIDs from the tx's receipt logs. ${landed.size} attestation(s) from earlier layers already landed; later layers were not sent.`,
+      `EFS write layer ${layer} MINED successfully (tx ${txHash}) but its Attested logs could not be extracted — all ${mintedRefs.length} attestation(s) in this transaction (${mintedRefs.join(', ')}) EXIST on-chain with unknown UIDs. Do NOT resend them or retry the write (either would duplicate them); recover the UIDs from the tx's receipt logs. ${landed.size} attestation(s) from earlier layers (or earlier parts of this layer) already landed; later layers were not sent.${notSentClause(notSentRefs)}`,
       { code: 'PartialBatchFailure', cause, details: classified.shortMessage },
     )
     this.layer = layer
     this.mintedRefs = mintedRefs
+    this.notSentRefs = notSentRefs
     this.landed = landed
     this.txHash = txHash
   }
@@ -407,22 +443,36 @@ export class WriteNotSentError extends EfsError {
   override name = 'WriteNotSentError'
   /** The DAG layer whose `multiAttest` was never sent. */
   readonly layer: number
-  /** The refs that were in the un-sent layer (none of which minted). */
+  /** The refs in the transaction that was never sent (none of which minted): the
+   * whole layer's remainder, or the part that failed when the layer went in parts. */
   readonly failedRefs: readonly string[]
-  /** The `ref → UID` table from layers that *did* land before this attempt. */
+  /** Under a gas policy (ADR-0024) a layer can go in PARTS: the refs of THIS layer
+   * after the part that failed, which were NOT sent (they never minted). Empty when
+   * the layer went whole. Every LATER layer was not sent either. A recovery that
+   * resends only the failed part would leave these out (e.g. the placement PIN). */
+  readonly notSentRefs: readonly string[]
+  /** The `ref → UID` table from layers (and earlier parts of this layer) that *did*
+   * land before this attempt. */
   readonly landed: RefMap
-  constructor(layer: number, failedRefs: readonly string[], landed: RefMap, cause: unknown) {
+  constructor(
+    layer: number,
+    failedRefs: readonly string[],
+    landed: RefMap,
+    cause: unknown,
+    notSentRefs: readonly string[] = [],
+  ) {
     const classified = classifyError(cause)
     const guidance =
       landed.size === 0
         ? `No earlier EAS layer landed. If no completed storage is attached ('storage'), nothing from this attempt is on-chain and a retry is safe; with 'storage' attached, pass storage.web3Uri as an explicit mirror on the retry instead of re-paying the deploy.`
         : `${landed.size} attestation(s) from earlier layers (or earlier parts of this layer) ALREADY LANDED and fs.write does not resume — a whole-write retry would re-mint them (and can revert on permanent duplicate anchors). Recover from 'landed' (and 'storage', when attached) instead of retrying.`
     super(
-      `EFS write could not be sent at layer ${layer} — the transaction was never broadcast (${failedRefs.length} attestation(s): ${failedRefs.join(', ')}). No tx is in flight for this layer. ${guidance}`,
+      `EFS write could not be sent at layer ${layer} — the transaction was never broadcast (${failedRefs.length} attestation(s): ${failedRefs.join(', ')}). No tx is in flight for this layer. ${guidance}${notSentClause(notSentRefs)}`,
       { code: 'PartialBatchFailure', cause, details: classified.shortMessage },
     )
     this.layer = layer
     this.failedRefs = failedRefs
+    this.notSentRefs = notSentRefs
     this.landed = landed
   }
 }
@@ -444,18 +494,32 @@ export class WriteSendUnknownError extends EfsError {
   override name = 'WriteSendUnknownError'
   /** The DAG layer whose send outcome is unknown. */
   readonly layer: number
-  /** The refs in that layer — possibly minted, possibly not. */
+  /** The refs in the transaction whose send is unknown — possibly minted, possibly
+   * not: the whole layer, or the part when the layer went in parts. */
   readonly refs: readonly string[]
-  /** The `ref → UID` table from layers that landed BEFORE this one. */
+  /** Under a gas policy (ADR-0024) a layer can go in PARTS: the refs of THIS layer
+   * after the part that failed, which were NOT sent (they never minted). Empty when
+   * the layer went whole. Every LATER layer was not sent either. A recovery that
+   * resends only the failed part would leave these out (e.g. the placement PIN). */
+  readonly notSentRefs: readonly string[]
+  /** The `ref → UID` table from layers (and earlier parts of this layer) that landed
+   * BEFORE this transaction. */
   readonly landed: RefMap
-  constructor(layer: number, refs: readonly string[], landed: RefMap, cause: unknown) {
+  constructor(
+    layer: number,
+    refs: readonly string[],
+    landed: RefMap,
+    cause: unknown,
+    notSentRefs: readonly string[] = [],
+  ) {
     const classified = classifyError(cause)
     super(
-      `EFS write layer ${layer}: the send failed WITHOUT a response — the transport dropped, so whether the transaction was broadcast is UNKNOWN and it MAY still mine (${refs.length} attestation(s): ${refs.join(', ')}; no tx hash is available). Do NOT blindly retry — a broadcast layer would be duplicated (or revert on permanent duplicate anchors); check the signing account's pending transactions/nonce or the layer's Attested events first. ${landed.size} attestation(s) from earlier layers already landed.`,
+      `EFS write layer ${layer}: the send failed WITHOUT a response — the transport dropped, so whether the transaction was broadcast is UNKNOWN and it MAY still mine (${refs.length} attestation(s): ${refs.join(', ')}; no tx hash is available). Do NOT blindly retry — a broadcast layer would be duplicated (or revert on permanent duplicate anchors); check the signing account's pending transactions/nonce or the layer's Attested events first. ${landed.size} attestation(s) from earlier layers (or earlier parts of this layer) already landed; later layers were not sent.${notSentClause(notSentRefs)}`,
       { code: 'PartialBatchFailure', cause, details: classified.shortMessage },
     )
     this.layer = layer
     this.refs = refs
+    this.notSentRefs = notSentRefs
     this.landed = landed
   }
 }
@@ -490,11 +554,13 @@ export class GasCeilingExceeded extends EfsError {
 /**
  * Under a gas policy ({@link SubmitContext.maxBatchGas}, ADR-0024) a batch's gas
  * could not be estimated — the public client has no `estimateContractGas`, no
- * signing account is resolvable, or the estimate call itself failed (an RPC error,
- * or a revert the slot-race re-check does not explain). Without a size the batch
- * could be one the wallet cannot send, so the write stops closed. Thrown as the
- * `cause` of a {@link WriteNotSentError}; the estimate failure (if any) is its own
- * `cause`.
+ * signing account is resolvable, or the estimate failed for a SINGLE attestation
+ * (a batch of several whose estimate fails without revert evidence is halved
+ * first, since some nodes refuse to estimate a batch over their own gas cap). A
+ * revert with evidence is not this error: it is reported as the revert itself.
+ * Without a size the batch could be one the wallet cannot send, so the write stops
+ * closed. Thrown as the `cause` of a {@link WriteNotSentError}; the estimate
+ * failure (if any) is its own `cause`.
  */
 export class GasEstimateFailed extends EfsError {
   override name = 'GasEstimateFailed'
@@ -1195,6 +1261,8 @@ export interface LayeredWriteResult {
 
 /** The ANCHOR schema's field layout (`string name, bytes32 forSchema`). */
 const ANCHOR_FIELDS = [{ type: 'string' }, { type: 'bytes32' }] as const
+/** MIRROR attestation data: (transportDefinition, uri) — graph.ts `mirrorEncoder`. */
+const MIRROR_FIELDS = [{ type: 'bytes32' }, { type: 'string' }] as const
 
 /**
  * GET-OR-CREATE for a layer's planned ANCHORs (r3743049284): any whose slot
@@ -1342,6 +1410,7 @@ async function leadingPartUnderCeiling(
   for (;;) {
     const built = buildLayerRequests(part, lookup)
     const call = buildMultiAttest(ctx.easAddress, built.requests)
+    const [only] = part
     let gas: bigint
     try {
       gas = await ctx.publicClient.estimateContractGas({
@@ -1353,13 +1422,52 @@ async function leadingPartUnderCeiling(
         account,
       })
     } catch (cause) {
-      throw new GasEstimateFailed(built.flatRefs, 'the estimate call failed', cause)
+      // A revert with evidence is the batch's own outcome: halving cannot fix it,
+      // and the caller reports it as the revert (or rebinds a raced slot).
+      if (classifyError(cause).code === 'ContractReverted') throw new GasEstimateReverted(cause)
+      // Any other failure may be the node refusing to estimate a batch this big
+      // (geth's RPC gas cap, a node that caps estimates at 2^24): halve and try
+      // again. Only a single attestation that cannot be estimated stops the write.
+      if (part.length === 1 && only !== undefined) {
+        throw new GasEstimateFailed(built.flatRefs, 'the estimate call failed', cause)
+      }
+      part = part.slice(0, Math.ceil(part.length / 2))
+      continue
     }
     if (gas <= ceiling) return built
-    const [only] = part
     if (part.length === 1 && only !== undefined)
       throw new GasCeilingExceeded(only.ref, gas, ceiling)
     part = part.slice(0, Math.ceil(part.length / 2))
+  }
+}
+
+/** A plan's MIRROR URIs against the gas policy's URI cap — before any layer, so a
+ * refusal never strands a landed DATA. Pure (decodes the planned attestation data). */
+function assertMirrorUrisUnderPolicy(plan: FileWriteGraph, maxBytes: number | undefined): void {
+  if (maxBytes === undefined) return
+  for (const att of plan.attestations) {
+    if (att.kind !== 'MIRROR') continue
+    let uri: string
+    try {
+      ;[, uri] = decodeAbiParameters(MIRROR_FIELDS, att.data)
+    } catch {
+      continue // not a well-formed MIRROR: MirrorResolver refuses it at its layer anyway
+    }
+    const bytes = new TextEncoder().encode(uri).length
+    if (bytes > maxBytes) {
+      throw new EfsError(
+        `EFS write: mirror '${att.ref}' has a ${bytes}-byte URI, over this chain's ${maxBytes}-byte limit — one MIRROR that long needs more gas than one transaction may use here, and it cannot be split. Nothing was sent. Use a shorter URI (e.g. a content-addressed \`ipfs://\` / \`ar://\` reference), or store the bytes on-chain instead of in a \`data:\` URI.`,
+        { code: 'InvalidArgument' },
+      )
+    }
+  }
+}
+
+/** Internal: a batch's gas estimate REVERTED with evidence. Carries the revert as
+ * `cause`; the submitter unwraps it (never surfaced as-is). */
+class GasEstimateReverted extends Error {
+  constructor(override readonly cause: unknown) {
+    super('gas estimate reverted')
   }
 }
 
@@ -1410,6 +1518,7 @@ export async function submitLayeredTier1(
   await assertOverviewTagDefinition(plan, ctx)
   // Pure structural check — costs nothing, so it runs for EVERY plan.
   assertPlanRefsResolvable(plan)
+  assertMirrorUrisUnderPolicy(plan, ctx.maxMirrorUriBytes)
   const maxBatchGas = ctx.maxBatchGas
   if (maxBatchGas !== undefined && (typeof maxBatchGas !== 'bigint' || maxBatchGas <= 0n)) {
     // A zero/negative ceiling would refuse every attestation; a non-bigint would
@@ -1470,6 +1579,9 @@ export async function submitLayeredTier1(
       // still carries `flatRefs`.)
       const lookup: RefMap = new Map([...resolved, ...reused])
       let { requests, flatRefs } = buildLayerRequests(layerAtts, lookup)
+      // Under a gas ceiling, the rest of the remainder after the part sent below:
+      // every failure after the split names it, so a recovery cannot miss it.
+      let notSentRefs: readonly string[] = []
 
       // Cancellation boundary: bail BEFORE sending this layer's irreversible multiAttest (never
       // mid-flight — a tx already broadcast can't be unsent). Once an earlier layer has landed
@@ -1536,29 +1648,34 @@ export async function submitLayeredTier1(
         try {
           part = await leadingPartUnderCeiling(layerAtts, lookup, maxBatchGas, ctx)
         } catch (cause) {
-          if (
-            cause instanceof GasEstimateFailed &&
-            cause.cause !== undefined &&
-            (await slotRaceExplains(cause.cause))
-          ) {
-            continue
-          }
-          throw new WriteNotSentError(layer, flatRefs, new Map(resolved), cause)
+          // A revert the estimate surfaced is reported as the revert itself (as the
+          // no-policy path's simulation revert is), unless the slot race explains it.
+          const revert = cause instanceof GasEstimateReverted ? cause.cause : undefined
+          if (revert !== undefined && (await slotRaceExplains(revert))) continue
+          throw new WriteNotSentError(layer, flatRefs, new Map(resolved), revert ?? cause)
         }
         requests = part.requests
         flatRefs = part.flatRefs
+        const inPart = new Set(flatRefs)
+        notSentRefs = layerAtts.map((a) => a.ref).filter((ref) => !inPart.has(ref))
         // The estimates took round trips: re-run the cancellation and chain guards so
         // they still sit IMMEDIATELY before this part's broadcast (same handling as
         // above — this part is unsent either way).
         if (ctx.signal?.aborted) {
           if (resolved.size === 0) ctx.signal.throwIfAborted()
-          throw new WriteNotSentError(layer, flatRefs, new Map(resolved), ctx.signal.reason)
+          throw new WriteNotSentError(
+            layer,
+            flatRefs,
+            new Map(resolved),
+            ctx.signal.reason,
+            notSentRefs,
+          )
         }
         try {
           await ctx.assertChain?.()
         } catch (cause) {
           if (resolved.size === 0) throw cause
-          throw new WriteNotSentError(layer, flatRefs, new Map(resolved), cause)
+          throw new WriteNotSentError(layer, flatRefs, new Map(resolved), cause, notSentRefs)
         }
       }
       const call = buildMultiAttest(ctx.easAddress, requests)
@@ -1584,9 +1701,9 @@ export async function submitLayeredTier1(
         if (isDefiniteSendRefusal(cause)) {
           // Typically a simulation revert: a planned slot was claimed after the check.
           if (await slotRaceExplains(cause)) continue
-          throw new WriteNotSentError(layer, flatRefs, new Map(resolved), cause)
+          throw new WriteNotSentError(layer, flatRefs, new Map(resolved), cause, notSentRefs)
         }
-        throw new WriteSendUnknownError(layer, flatRefs, new Map(resolved), cause)
+        throw new WriteSendUnknownError(layer, flatRefs, new Map(resolved), cause, notSentRefs)
       }
 
       let receipt: TransactionReceipt
@@ -1600,7 +1717,15 @@ export async function submitLayeredTier1(
         receipt = await ctx.publicClient.waitForTransactionReceipt({ hash: txHash })
       } catch (cause) {
         // (b) Tx sent, receipt unknown — may still mine; carry the txHash, mined:false.
-        throw new WriteRevertedError(layer, flatRefs, new Map(resolved), txHash, false, cause)
+        throw new WriteRevertedError(
+          layer,
+          flatRefs,
+          new Map(resolved),
+          txHash,
+          false,
+          cause,
+          notSentRefs,
+        )
       }
 
       // (c) A mined-but-reverted tx yields a receipt with `status: 'reverted'`.
@@ -1620,6 +1745,7 @@ export async function submitLayeredTier1(
           new EfsError(`multiAttest reverted on-chain (tx ${txHash}).`, {
             code: 'ContractReverted',
           }),
+          notSentRefs,
         )
       }
 
@@ -1635,7 +1761,14 @@ export async function submitLayeredTier1(
         // did not mint — here every ref DID), and NOT unsent. The distinct class
         // makes the duplicate-on-resend hazard structural: recovery re-reads the
         // tx's logs instead of replaying the layer.
-        throw new WriteUidsUnknownError(layer, flatRefs, new Map(resolved), txHash, cause)
+        throw new WriteUidsUnknownError(
+          layer,
+          flatRefs,
+          new Map(resolved),
+          txHash,
+          cause,
+          notSentRefs,
+        )
       }
       const minted: { ref: string; uid: Hex }[] = flatRefs.map((ref, i) => {
         // `extractMintedUIDs` asserts `uids.length === flatRefs.length`, so the

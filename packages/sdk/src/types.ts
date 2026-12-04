@@ -418,6 +418,11 @@ export type CallStatus =
 
 export type WriteOptions = {
   contentType?: string
+  /**
+   * Called after each EAS transaction confirms. `step` is the dependency layer and
+   * `total` the number of layers. Under a chain gas policy (ADR-0024) a layer can go
+   * in parts, one transaction each, so the same `step` can repeat.
+   */
   onProgress?: (p: { step: number; total: number; phase: string }) => void
   resume?: WriteReceipt
   signal?: AbortSignal

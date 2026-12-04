@@ -244,11 +244,7 @@ export async function resolveMirrors(
   }
   const autoLimit = chunkCap !== undefined ? Math.min(limit, chunkCap) : limit
   if (!forced && bytes.byteLength > autoLimit) {
-    throw new PayloadTooLarge(
-      bytes.byteLength,
-      autoLimit,
-      chunkCap !== undefined && autoLimit === chunkCap ? chunkCap : undefined,
-    )
+    throw new PayloadTooLarge(bytes.byteLength, autoLimit, chunkCap)
   }
 
   // The web3:// mirror's transport is the `web3` scheme (the /transports/onchain
@@ -582,6 +578,9 @@ export async function writeFileTier1(
     ...(ctx.assertChain !== undefined ? { assertChain: ctx.assertChain } : {}),
     // Per-chain gas ceiling (ADR-0024): split each layer's multiAttest under it.
     ...(ctx.gasPolicy !== undefined ? { maxBatchGas: ctx.gasPolicy.maxBatchGas } : {}),
+    ...(ctx.gasPolicy?.maxMirrorUriBytes !== undefined
+      ? { maxMirrorUriBytes: ctx.gasPolicy.maxMirrorUriBytes }
+      : {}),
     ...(onProgress !== undefined
       ? {
           onLayer: (event: LayerResult) =>

@@ -46,6 +46,14 @@ export type EfsGasPolicy = {
    * (the SDK writes ONE chunk; multi-chunk writes are not implemented).
    */
   maxChunkBytes: number
+  /**
+   * Longest MIRROR URI, in UTF-8 bytes, a write may attest on this chain. Each 32 B
+   * of URI is a new storage slot, and one attestation cannot be split, so a long URI
+   * (typically a `data:` URI) makes one MIRROR too big for `maxBatchGas` on its own.
+   * Checked before the write's first transaction, so the refusal never leaves a
+   * DATA without its MIRROR. Omitted ⇒ only MirrorResolver's 8,192-byte cap.
+   */
+  maxMirrorUriBytes?: number
 }
 
 /** Sepolia's EIP-155 chain id. */
@@ -58,7 +66,14 @@ const SEPOLIA_CHAIN_ID = 11155111
  * 2^24 for estimate drift, and a 9,400-byte chunk deploy is ~14.75M.
  */
 export const GAS_POLICIES: Readonly<Record<number, EfsGasPolicy>> = Object.freeze({
-  [SEPOLIA_CHAIN_ID]: Object.freeze({ maxBatchGas: 15_000_000n, maxChunkBytes: 9_400 }),
+  [SEPOLIA_CHAIN_ID]: Object.freeze({
+    maxBatchGas: 15_000_000n,
+    maxChunkBytes: 9_400,
+    // From #72's live MIRROR measurements: a `data:` MIRROR is ~8.1M at a ~1,368-byte
+    // URI and ~13.0M at ~2,732 bytes, so ~3,600 gas per URI byte and 15M at ~3,290 B.
+    // 3,000 leaves ~1M for an attester's first-write storage and estimate drift.
+    maxMirrorUriBytes: 3_000,
+  }),
 })
 
 /**
@@ -80,7 +95,7 @@ export function resolveGasPolicy(
 ): EfsGasPolicy | undefined {
   if (override === false) return undefined
   if (override === undefined) return GAS_POLICIES[chainId]
-  const { maxBatchGas, maxChunkBytes } = override as Partial<EfsGasPolicy>
+  const { maxBatchGas, maxChunkBytes, maxMirrorUriBytes } = override as Partial<EfsGasPolicy>
   if (typeof maxBatchGas !== 'bigint' || maxBatchGas <= 0n) {
     throw new EfsError(
       `EFS write: \`write.gasPolicy.maxBatchGas\` is ${String(maxBatchGas)} — it must be a positive bigint (gas units, e.g. 15_000_000n). Pass \`write.gasPolicy: false\` to turn the policy off.`,
@@ -93,5 +108,20 @@ export function resolveGasPolicy(
       { code: 'InvalidArgument' },
     )
   }
-  return { maxBatchGas, maxChunkBytes }
+  if (
+    maxMirrorUriBytes !== undefined &&
+    (typeof maxMirrorUriBytes !== 'number' ||
+      !Number.isInteger(maxMirrorUriBytes) ||
+      maxMirrorUriBytes <= 0)
+  ) {
+    throw new EfsError(
+      `EFS write: \`write.gasPolicy.maxMirrorUriBytes\` is ${String(maxMirrorUriBytes)} — it must be a positive integer byte count (omit it for no limit beyond MirrorResolver's).`,
+      { code: 'InvalidArgument' },
+    )
+  }
+  return {
+    maxBatchGas,
+    maxChunkBytes,
+    ...(maxMirrorUriBytes !== undefined ? { maxMirrorUriBytes } : {}),
+  }
 }
