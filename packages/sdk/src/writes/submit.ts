@@ -1576,19 +1576,20 @@ function decodedRevertIn(cause: unknown): boolean {
   return isAbiRevertData(revert.raw)
 }
 
-/**
- * `true` when no node answered the estimate: viem reports an HTTP status (a 429, a
- * 5xx) or a timeout, or the error carries no JSON-RPC code anywhere in its chain (a
- * dropped connection, or a client outside viem that threw a code-less error). A node
- * that ANSWERED with an error (a revert, `gas required exceeds allowance`, an internal
- * error) carries a code and is not this. Note that viem's `fallback` transport keeps
- * only the LAST endpoint's error, so a revert worded outside viem's
- * `/execution reverted/` from one endpoint followed by a 429 from the next reads as
- * unanswered here; partitioning a layer before sending any part of it keeps that safe.
- */
 /** JSON-RPC "limit exceeded" (EIP-1474), Infura's rate-limit answer. */
 const RATE_LIMIT_RPC_CODE = -32005
 
+/**
+ * `true` when no node answered the estimate: a rate limit (HTTP 429, a JSON-RPC 429 or
+ * -32005 anywhere in the chain), or, in viem's own error tree, an HTTP status, a
+ * timeout or no JSON-RPC code at all (a dropped connection). A node that ANSWERED with
+ * an error (a revert, `gas required exceeds allowance`, an internal error) carries a
+ * code and is not this; a code-less error from a client outside viem is not either.
+ * Note that viem's `fallback` transport keeps only the LAST endpoint's error, so a
+ * revert worded outside viem's `/execution reverted/` from one endpoint followed by a
+ * 429 from the next reads as unanswered here; partitioning a layer before sending any
+ * part of it keeps that safe.
+ */
 function estimateUnanswered(cause: unknown): boolean {
   // Rate limits arrive as an answer too: since viem 2.52 an HTTP error whose body is
   // JSON-RPC is returned as that RPC error (Alchemy: HTTP 429 with `code: 429`), and
