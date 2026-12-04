@@ -27,8 +27,8 @@ const efs = createEfsClient({
   account, // the signing address; omit for a read-only client
 })
 // (viem-native callers can pass `{ publicClient, walletClient }` instead.)
-// Every read verifies the live chain id, so a wallet that switches networks is
-// caught (`WrongChain`). With your own viem client, `http(url, { batch: true })`
+// Every read re-checks the live chain id; a network switch during a read fails
+// closed (`WrongChain`). With your own viem client, `http(url, { batch: true })`
 // lets those `eth_chainId` checks share HTTP requests with other concurrent calls
 // (fewer round trips, not fewer RPC calls).
 
