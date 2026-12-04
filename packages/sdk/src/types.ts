@@ -890,7 +890,7 @@ export type FileInfo = {
    * listing shows the folder under this lens (that needs a lens attester's contribution
    * under it, and no whiteout). A legacy file anchor in the generic slot with no
    * placement under the lens also reads as `'dir'`, as `fs.list` labels it. Absent when
-   * `exists` is false. Under `followRedirects`, a path whose walk followed a link and
+   * `exists` is false. Under `followRedirects`, a path whose walk met a link and
    * found no placed file is `exists: false`, even where its literal anchor is a folder,
    * and so is a link to a folder (`fs.list` does not follow links). */
   kind?: 'file' | 'dir'

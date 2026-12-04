@@ -240,8 +240,8 @@ export async function resolvePlacement(
   return r === VIA_LINK_ABSENT ? null : r
 }
 
-/** A `followRedirects` walk that followed at least one link and found no placed
- * file: a broken link (Dangling, CycleStopped, DepthExceeded), a link to an anchor
+/** A `followRedirects` walk that met a link (followed it, or found it broken) and
+ * found no placed file: a broken link (Dangling, CycleStopped, DepthExceeded), a link to an anchor
  * where nothing is placed under the lens, or a link to a DATA partway along the path.
  * `info`/`exists` report it as absent. They must not probe the path's literal anchors
  * as a folder: once a link is followed, the literal path is not what was resolved.
