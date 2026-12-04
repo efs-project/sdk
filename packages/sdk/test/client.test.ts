@@ -91,6 +91,54 @@ describe('createEfsClient — ProviderConfig normalization (EIP-1193 boundary)',
   })
 })
 
+describe('fs.write — content must be a Uint8Array', () => {
+  const writable = () => {
+    const provider = createMockProvider({ chainId: CHAIN_ID })
+    return createEfsClient({ provider, chain: localChain, account: addr(99) }) as unknown as {
+      fs: { write(p: string, c: unknown): Promise<unknown> }
+    }
+  }
+
+  it('a string is a typed InvalidArgument naming TextEncoder, before any chain read', async () => {
+    const err = await writable()
+      .fs.write('/x', 'hello')
+      .catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(EfsError)
+    expect((err as EfsError).code).toBe('InvalidArgument')
+    expect((err as EfsError).message).toContain('got string')
+    expect((err as EfsError).message).toContain('new TextEncoder().encode(text)')
+  })
+
+  it('an ArrayBuffer names the Uint8Array wrap; other shapes are named', async () => {
+    const efs = writable()
+    const buf = await efs.fs.write('/x', new ArrayBuffer(4)).catch((e: unknown) => e)
+    expect((buf as EfsError).code).toBe('InvalidArgument')
+    expect((buf as EfsError).message).toContain('got ArrayBuffer')
+    expect((buf as EfsError).message).toContain('new Uint8Array(buffer)')
+    for (const [value, named] of [
+      [undefined, 'got undefined'],
+      [null, 'got null'],
+      [[1, 2, 3], 'got Array'],
+      [new Uint16Array(2), 'got Uint16Array'],
+    ] as const) {
+      const e = await efs.fs.write('/x', value).catch((x: unknown) => x)
+      expect((e as EfsError).code).toBe('InvalidArgument')
+      expect((e as EfsError).message).toContain(named)
+    }
+  })
+
+  it('a Uint8Array from another realm and a Buffer pass the check', async () => {
+    const { runInNewContext } = await import('node:vm')
+    const foreign = runInNewContext('new Uint8Array(3)') as unknown
+    expect(foreign instanceof Uint8Array).toBe(false)
+    const efs = writable()
+    // Past the content check, the write reaches deployment resolution (no deployment for
+    // this chain), the same as a local Uint8Array.
+    await expect(efs.fs.write('/x', foreign)).rejects.toThrow(DeploymentNotFound)
+    await expect(efs.fs.write('/x', Buffer.from('hi'))).rejects.toThrow(DeploymentNotFound)
+  })
+})
+
 describe('createEfsClient — runtime write gate', () => {
   it('a read-only client rejects writes with WalletRequired (the backstop)', async () => {
     const provider = createMockProvider({ chainId: CHAIN_ID })
