@@ -2,7 +2,7 @@
 
 TypeScript SDK for the **Ethereum File System (EFS)** — read and write an on-chain filesystem built on EAS attestations.
 
-> **Status: pre-1.0.** The read/write core (fetch + verify + lens-scoped resolution, single-file write) is implemented; some surfaces (folder Overviews, preview, one-signature batch, directory filtering) still throw `NotImplemented`. See [`docs/specs/overview.md`](../../docs/specs/overview.md) for how it works and [`docs/adr/`](../../docs/adr) for decisions.
+> **Status: pre-1.0, unpublished.** The read/write core (fetch + verify + lens-scoped resolution, single-file write, folder listing with directory filtering, folder Overviews) is implemented; a few surfaces (`fs.preview`, one-signature `efs.batch`, `efs.sorts`, the `fetch`/`verifier` client options) still throw `NotImplemented` — see the lists under the quickstart. See [`docs/specs/overview.md`](../../docs/specs/overview.md) for how it works and [`docs/adr/`](../../docs/adr) for decisions.
 
 ## Install
 
