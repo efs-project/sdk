@@ -1400,8 +1400,9 @@ describe('makePinsNs', () => {
   })
 
   it('place REFUSES an ANCHOR outside the DATA file bucket (r3741358639)', async () => {
-    // A generic-folder/PROPERTY-key anchor IS an ANCHOR but file resolution
-    // only discovers DATA-bucket terminals.
+    // A generic-folder anchor IS an ANCHOR, but file resolution reads it only as a
+    // fallback (legacy file anchors): the placement shows until anyone creates a
+    // DATA-bucket anchor of that name. Still refused; the message says exactly that.
     const { ctx, calls } = makeSubmitCtx()
     const pins = makePinsNs({
       getDeployment: () => deployment,
@@ -1413,6 +1414,28 @@ describe('makePinsNs', () => {
     const err = await pins.place(ANCHOR, DATA).catch((e) => e)
     expect((err as { code?: string }).code).toBe('InvalidArgument')
     expect(String((err as Error).message)).toMatch(/not the DATA file bucket/)
+    expect(String((err as Error).message)).toMatch(
+      /found as a file only while no file anchor of that name exists/,
+    )
+    expect(String((err as Error).message)).not.toMatch(/never reads/)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('place REFUSES an ANCHOR in another typed bucket: file resolution never reads it', async () => {
+    const { ctx, calls } = makeSubmitCtx()
+    const pins = makePinsNs({
+      getDeployment: () => deployment,
+      publicClient: gateClient({ anchorBucket: SCHEMAS.property }) as never, // a property-key anchor
+      submitContext: () => ctx,
+      attester: () => ATTESTER,
+      revoke: async () => uid(0),
+    })
+    const err = await pins.place(ANCHOR, DATA).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(
+      /never reads a typed anchor outside the DATA bucket/,
+    )
+    expect(String((err as Error).message)).not.toMatch(/found as a file only while/)
     expect(calls).toHaveLength(0)
   })
 

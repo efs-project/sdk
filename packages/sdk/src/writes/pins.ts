@@ -135,7 +135,11 @@ export function makePinsNs(deps: PinsNsDeps): PinsNs {
       }
       if (anchorBucket.toLowerCase() !== dep.schemas.data.toLowerCase()) {
         throw new EfsError(
-          `efs.graph.pins.place: the definition ${anchor} lives in bucket ${anchorBucket}, not the DATA file bucket — file resolution can never discover this placement (folder/typed anchors are not file slots).`,
+          `efs.graph.pins.place: the definition ${anchor} lives in bucket ${anchorBucket}, not the DATA file bucket. ${
+            /^0x0{64}$/.test(anchorBucket)
+              ? 'A generic (folder) anchor is found as a file only while no file anchor of that name exists, and the placement disappears once anyone creates one.'
+              : 'File resolution never reads a typed anchor outside the DATA bucket, so nothing would find this placement.'
+          }`,
           { code: 'InvalidArgument' },
         )
       }
