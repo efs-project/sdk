@@ -113,8 +113,15 @@ export interface PropsNsDeps {
 
 /** Construct the `efs.props` namespace bound to a client's deps. */
 export function makePropsNs(deps: PropsNsDeps): PropsNs {
-  const lensAttester = (lens: Lens | Address | undefined, verb: string): Promise<Address> =>
-    singleLensAttester(verb, lens, deps.attester, { publicClient: deps.publicClient as never })
+  // Lens resolution (identity() → ENS) must go through a chain-guarded client, as fs.*
+  // does via readContext: an unguarded ENS lookup on a drifted provider would key the
+  // read on an attester from another chain's registry.
+  const lensAttester = (
+    lens: Lens | Address | undefined,
+    verb: string,
+    client: unknown,
+  ): Promise<Address> =>
+    singleLensAttester(verb, lens, deps.attester, { publicClient: client as never })
 
   return {
     set: async (dataUID, key, value) => {
@@ -161,11 +168,12 @@ export function makePropsNs(deps: PropsNsDeps): PropsNs {
     },
 
     get: async (dataUID, key, opts) => {
-      const attester = await lensAttester(opts?.lens, 'efs.props.get')
+      const rc = await deps.readContext()
+      const attester = await lensAttester(opts?.lens, 'efs.props.get', rc.publicClient)
       // Reuse the read engine's reserved/custom property reader (same lookup for any
       // key: resolveAnchor(dataUID, key, PROPERTY) → getActivePinTarget → decode value).
       const prop = await readReservedProperty(
-        await deps.readContext(),
+        rc,
         dataUID,
         attester,
         // `readReservedProperty` is typed to the reserved keys but the lookup is
@@ -180,7 +188,7 @@ export function makePropsNs(deps: PropsNsDeps): PropsNs {
       // Guard against a chain switch between resolving `dep` and the enumeration reads below
       // (TOCTOU). The per-key value reads use `readContext` (already guarded client-side).
       const pc = deps.guardReadClient?.(dep.chainId) ?? deps.publicClient
-      const attester = await lensAttester(opts?.lens, 'efs.props.list')
+      const attester = await lensAttester(opts?.lens, 'efs.props.list', pc)
 
       // Enumerate the key-ANCHORs under the DATA typed as PROPERTY (each property key is
       // a child anchor whose `forSchema = PROPERTY_SCHEMA_UID`) via the CANONICAL,

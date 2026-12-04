@@ -12,8 +12,8 @@ import { type Lens, type LensContext, lens, resolveLens } from './resolve.js'
 export type GraphLensInput = Lens | Address | readonly Address[]
 
 /** The ordered attesters for a graph read. `undefined` falls back to the connected
- * attester (these verbs never fall back to the system lens), and a malformed input is
- * `InvalidArgument`, never a raw TypeError. */
+ * attester (these verbs never fall back to the system lens); an empty lens is
+ * `LensRequired`; a malformed input is `InvalidArgument`, never a raw TypeError. */
 export async function graphLensAttesters(
   verb: string,
   input: GraphLensInput | undefined,
@@ -29,16 +29,24 @@ export async function graphLensAttesters(
     }
     return [me]
   }
+  let attesters: readonly Address[]
   try {
     // An address list goes through lens(), so it gets the checks a Lens gets: each
     // entry a valid address, duplicates dropped, at most MAX_LENSES.
     const l = Array.isArray(input) ? lens(input as readonly Address[]) : (input as Lens | Address)
-    return await resolveLens(l, ctx)
+    attesters = await resolveLens(l, ctx)
   } catch (err) {
     // As resolveAttesters does for fs.*: a failed ENS lookup inside identity() surfaces
     // typed (ADR-0007); an EfsError passes through unchanged.
     throw classifyError(err)
   }
+  // An empty lens (`[]`, or a custom Lens resolving to nothing) is a read with no
+  // attester, not an empty result: answering [] would report a false absence. Same
+  // rule as fs.* (resolveAttesters).
+  if (attesters.length === 0) {
+    throw new EfsError(`${verb}: the lens resolves to no attester.`, { code: 'LensRequired' })
+  }
+  return attesters
 }
 
 /** The ONE attester a single-attester read (`efs.props`) keys on. A lens that resolves
@@ -50,6 +58,14 @@ export async function singleLensAttester(
   attester: () => Address | undefined,
   ctx: LensContext,
 ): Promise<Address> {
+  // The type is Lens | Address. An address list is refused even with one entry, as
+  // fs.* refuse it, rather than read as a lens.
+  if (Array.isArray(input)) {
+    throw new EfsError(
+      `${verb}: expected a Lens (lens(), identity()) or one address, got an array.`,
+      { code: 'InvalidArgument' },
+    )
+  }
   const all = await graphLensAttesters(verb, input, attester, ctx)
   const [only] = all
   if (all.length !== 1 || only === undefined) {

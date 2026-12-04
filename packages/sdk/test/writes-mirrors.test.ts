@@ -873,20 +873,60 @@ describe('makeMirrorsNs', () => {
   })
 
   it('list surfaces a failed ENS lookup in identity() typed, as fs.* do (ADR-0007)', async () => {
+    const ens = async () => {
+      throw new TypeError('ens resolver exploded')
+    }
     const mirrors = makeMirrorsNs({
       getDeployment: () => deployment,
-      publicClient: {
-        ...makeReadClient(() => uid(0)),
-        getEnsAddress: async () => {
-          throw new TypeError('ens resolver exploded')
-        },
-      } as never,
+      publicClient: { ...makeReadClient(() => uid(0)), getEnsAddress: ens } as never,
+      guardReadClient: () => ({ ...makeReadClient(() => uid(0)), getEnsAddress: ens }) as never,
       submitContext: () => makeSubmitCtx().ctx,
       attester: () => ATTESTER,
       revoke: async () => uid(0),
     })
     const err = await mirrors.list(DATA, { lens: identity('alice.eth') }).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(EfsError)
+    expect(String((err as Error).message)).toMatch(/ens resolver exploded/)
+  })
+
+  it('list resolves an identity() lens through the chain-guarded client, never the raw one', async () => {
+    const OTHER = addr(0xb0b)
+    const scans: Address[] = []
+    const guarded = {
+      ...makeReadClient((fn, args) => {
+        if (fn === 'getReferencingBySchemaAndAttesterCount') return 1n
+        if (fn === 'getDataMirrors') {
+          if ((args[2] as bigint) !== 0n) return []
+          scans.push(args[1] as Address)
+          return []
+        }
+        return uid(0)
+      }),
+      getEnsAddress: async () => OTHER,
+    }
+    const mirrors = makeMirrorsNs({
+      getDeployment: () => deployment,
+      publicClient: {
+        ...makeReadClient(() => uid(0)),
+        getEnsAddress: async () => {
+          throw new Error('raw client used for ENS')
+        },
+      } as never,
+      guardReadClient: () => guarded as never,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => ATTESTER,
+      revoke: async () => uid(0),
+    })
+    await mirrors.list(DATA, { lens: identity('alice.eth') })
+    expect(scans).toEqual([OTHER])
+  })
+
+  it('list is LensRequired for an empty lens, not an empty result', async () => {
+    const scans: Address[] = []
+    await expect(mirrorsReading(scans).list(DATA, { lens: [] })).rejects.toMatchObject({
+      code: 'LensRequired',
+    })
+    expect(scans).toEqual([])
   })
 
   it('list with no lens and no connected attester is LensRequired', async () => {

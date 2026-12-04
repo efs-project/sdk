@@ -188,14 +188,15 @@ export function makeTagsNs(deps: TagsNsDeps): TagsNs {
       const dep = await (deps.liveDeployment ?? deps.getDeployment)()
       // Guard against a chain switch between resolving `dep` and the reads below (TOCTOU).
       const pc = deps.guardReadClient?.(dep.chainId) ?? deps.publicClient
+      // The lens first: a bad lens fails before the /tags/<name> walk spends any reads.
+      const attesters = await graphLensAttesters('efs.graph.tags.list', opts?.lens, deps.attester, {
+        publicClient: pc as never,
+      })
       const definitionUID = await resolveTagDefinition(
         pc as unknown as ResolvePublicClient,
         dep.contracts.indexer,
         definition,
       )
-      const attesters = await graphLensAttesters('efs.graph.tags.list', opts?.lens, deps.attester, {
-        publicClient: pc as never,
-      })
       const targetSchema = opts?.targetSchema ?? dep.schemas.anchor
       // One active-weight read per lens attester (independent → multicall coalescing).
       // TAGs are cardinality-N, so there is no first-wins truncation: every attester

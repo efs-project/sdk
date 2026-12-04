@@ -24,7 +24,7 @@ import { hashContent } from '../src/content/hash.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
-import { lens } from '../src/lenses/resolve.js'
+import { identity, lens } from '../src/lenses/resolve.js'
 import { type EdgeSubmitContext, submitEdgePlan } from '../src/writes/edge-submit.js'
 import {
   DEFAULT_TAG_WEIGHT,
@@ -705,6 +705,73 @@ describe('makeTagsNs', () => {
     })
     expect(reads).toEqual([A])
   })
+
+  it('list resolves an identity() lens through the chain-guarded client, never the raw one', async () => {
+    const OTHER = addr(0xb0b)
+    const reads: Address[] = []
+    const raw = {
+      ...makeReadClient(() => uid(0)),
+      getEnsAddress: async () => {
+        throw new Error('raw client used for ENS')
+      },
+    }
+    const guarded = {
+      ...makeReadClient((fn, args) => {
+        if (fn === 'getActiveTagWeight') {
+          reads.push(args[0] as Address)
+          return [true, 1n]
+        }
+        return uid(0)
+      }),
+      getEnsAddress: async () => OTHER,
+    }
+    const tags = makeTagsNs({
+      getDeployment: () => deployment,
+      publicClient: raw as never,
+      guardReadClient: () => guarded as never,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => ATTESTER,
+      revoke: async () => uid(0),
+    })
+    const out = await tags.list(TARGET, DEF, { lens: identity('alice.eth') })
+    expect(out).toEqual([{ attester: OTHER, weight: 1n }])
+    expect(reads).toEqual([OTHER])
+  })
+
+  it('list refuses a bad lens before the /tags/<name> walk reads anything', async () => {
+    const reads: string[] = []
+    const tags = makeTagsNs({
+      getDeployment: () => deployment,
+      publicClient: makeReadClient((fn) => {
+        reads.push(fn)
+        return uid(0)
+      }) as never,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => ATTESTER,
+      revoke: async () => uid(0),
+    })
+    await expect(tags.list(TARGET, '/tags/x', { lens: {} as never })).rejects.toMatchObject({
+      code: 'InvalidArgument',
+    })
+    expect(reads).toEqual([])
+  })
+
+  it('list is LensRequired with no lens and no connected attester, and for an empty lens', async () => {
+    const reads: Address[] = []
+    const noAccount = makeTagsNs({
+      getDeployment: () => deployment,
+      publicClient: makeReadClient(() => [true, 1n]) as never,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => undefined,
+      revoke: async () => uid(0),
+    })
+    await expect(noAccount.list(TARGET, DEF)).rejects.toMatchObject({ code: 'LensRequired' })
+    // An empty lens is a read with no attester, not "no tags" (a false absence).
+    await expect(tagsReading(reads).list(TARGET, DEF, { lens: [] })).rejects.toMatchObject({
+      code: 'LensRequired',
+    })
+    expect(reads).toEqual([])
+  })
 })
 
 // ── props namespace ─────────────────────────────────────────────────────────────
@@ -969,6 +1036,79 @@ describe('makePropsNs', () => {
       })
     }
     expect(pinReads).toEqual([])
+  })
+
+  it('get and list refuse an address list, even of one, as fs.* do', async () => {
+    const pinReads: Address[] = []
+    const props = propsReading(pinReads)
+    for (const bad of [[addr(1)], [addr(1), addr(1)]]) {
+      const err = await props.get(DATA, KEY, { lens: bad as never }).catch((e: unknown) => e)
+      expect((err as { code?: string }).code).toBe('InvalidArgument')
+      expect(String((err as Error).message)).toMatch(/got an array/)
+      await expect(props.list(DATA, { lens: bad as never })).rejects.toMatchObject({
+        code: 'InvalidArgument',
+      })
+    }
+    expect(pinReads).toEqual([])
+  })
+
+  it('get and list are LensRequired with no lens and no connected attester', async () => {
+    const props = makePropsNs({
+      getDeployment: () => deployment,
+      publicClient: makeReadClient(() => uid(0)) as never,
+      readContext,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => undefined,
+    })
+    await expect(props.get(DATA, KEY)).rejects.toMatchObject({ code: 'LensRequired' })
+    await expect(props.list(DATA)).rejects.toMatchObject({ code: 'LensRequired' })
+  })
+
+  it('get and list resolve an identity() lens through the chain-guarded client, never the raw one', async () => {
+    const OTHER = addr(0xb0b)
+    const rawEns = async () => {
+      throw new Error('raw client used for ENS')
+    }
+    const pinReads: Address[] = []
+    const chainClient = (ens: () => Promise<Address>) => ({
+      ...makeReadClient((fn, args) => {
+        if (fn === 'getChildCountBySchema') return 1n
+        if (fn === 'getAnchorsBySchema') return [KEY_ANCHOR]
+        if (fn === 'resolveAnchor') return args[1] === KEY ? KEY_ANCHOR : uid(0)
+        if (fn === 'getActivePinTarget') {
+          pinReads.push(args[1] as Address)
+          return args[0] === KEY_ANCHOR ? PROP_UID : uid(0)
+        }
+        if (fn === 'getAttestation') {
+          if (args[0] === KEY_ANCHOR) return { data: anchorEnc.encodeData([KEY, SCHEMAS.property]) }
+          return { data: propEnc.encodeData([VALUE]) }
+        }
+        return uid(0)
+      }),
+      getEnsAddress: ens,
+    })
+    const props = makePropsNs({
+      getDeployment: () => deployment,
+      publicClient: chainClient(rawEns) as never,
+      // list's enumeration client and get's read context are both the guarded ones.
+      guardReadClient: () => chainClient(async () => OTHER) as never,
+      readContext: () =>
+        ({
+          publicClient: chainClient(async () => OTHER),
+          deployment,
+          account: ATTESTER,
+        }) as never,
+      submitContext: () => makeSubmitCtx().ctx,
+      attester: () => ATTESTER,
+    })
+    const alice = { lens: identity('alice.eth') }
+    expect(await props.get(DATA, KEY, alice)).toBe(VALUE)
+    expect(pinReads).toEqual([OTHER])
+    pinReads.length = 0
+    expect(await props.list(DATA, alice)).toEqual([
+      { key: KEY, value: VALUE, propertyUID: PROP_UID },
+    ])
+    expect(pinReads.every((a) => a === OTHER) && pinReads.length > 0).toBe(true)
   })
 
   it('list enumerates key-ANCHORs, decodes names, reads values', async () => {
