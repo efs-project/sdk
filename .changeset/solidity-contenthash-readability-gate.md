@@ -1,5 +1,0 @@
----
-"@efs/solidity": patch
----
-
-The Solidity placement helpers now prove the same readability as the TypeScript gate (`reads/readability.ts`). Before, `place`, `placeExisting` and `setRedirect`'s SYMLINK→DATA hop checked only for an active MIRROR. A contract could then confirm a file whose default strict reads throw `MissingContentHash`. All three now also require a `contentHash` bound by the placing contract (`MissingContentHash(dataUID, author)`) that is in canonical form (`MalformedContentHash(dataUID, author, value)`). When the DATA's author is someone else, which `setRedirect` allows, they also revert `ContradictoryContentHash(dataUID, voucher, author)` if the author's own canonical claim names the same hash function with a different digest. Like the TypeScript gate, this proves presence and form, never that the hash matches the bytes. The thin `IEFSIndexerWrite` interface gains `resolveAnchor(bytes32,string,bytes32)`, which the deployed `EFSIndexer` already has. The edge resolver is found through the PIN schema's registered resolver, so callers pass nothing new.
