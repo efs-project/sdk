@@ -32,8 +32,8 @@ const gathering = new WeakMap<object, Promise<number>>()
 
 /**
  * The client's LIVE chain id, from an `eth_chainId` sent AFTER this call, never one already in
- * flight. Checks asked for in the same tick share one request, sent once the tick's synchronous
- * work and queued microtasks have run (`queueMicrotask`). That keeps the safety property: every
+ * flight. Checks asked for in the same tick share one request, sent from a microtask queued by
+ * the first of them (`queueMicrotask`), so after the microtasks already queued at that moment. That keeps the safety property: every
  * caller's answer comes from a request sent after it asked. A read's post-check, asked once the
  * read resolved, is therefore always answered by a request sent after the read. Reads that
  * resolve together (one multicall aggregate) share one post-check instead of sending one each.
@@ -51,7 +51,12 @@ export function liveChainId(client: ChainIdClient): Promise<number> {
   const sent = new Promise<unknown>((resolve, reject) => {
     queueMicrotask(() => {
       gathering.delete(client) // later callers get a new request: this one is going out now
-      request({ method: 'eth_chainId' }).then(resolve, reject)
+      // A synchronous throw or a non-promise answer must settle the check, never hang it.
+      try {
+        Promise.resolve(request({ method: 'eth_chainId' })).then(resolve, reject)
+      } catch (err) {
+        reject(err)
+      }
     })
   }).then(parseChainId)
   gathering.set(client, sent)

@@ -13,6 +13,7 @@ import type { AddressInfo } from 'node:net'
 import {
   http,
   type Address,
+  type Hex,
   type PublicClient,
   type Transport,
   type WalletClient,
@@ -210,6 +211,7 @@ describe.each(Object.keys(transports))('chain guard over %s', (name) => {
           abi: parseAbi(['function set(uint256)']),
           functionName: 'set',
           args: [1n],
+          account: ADDR,
           chain: null,
         })
         .then(
@@ -260,6 +262,23 @@ describe('liveChainId', () => {
     await until(() => releases.length === 2, 'a second request')
     for (const release of releases) release()
     await Promise.all([first, second])
+  })
+
+  it('a request that throws synchronously rejects the check instead of hanging it', async () => {
+    const client = {
+      getChainId: async () => -1,
+      request: () => {
+        throw new Error('provider exploded')
+      },
+    }
+    await expect(liveChainId(client)).rejects.toThrow(/provider exploded/)
+    // The failed request left nothing behind: the next check sends a new one.
+    await expect(liveChainId(client)).rejects.toThrow(/provider exploded/)
+  })
+
+  it('a non-promise answer still settles the check', async () => {
+    const client = { getChainId: async () => -1, request: () => numberToHex(CHAIN_A) }
+    expect(await liveChainId(client as never)).toBe(CHAIN_A)
   })
 
   it('16 reads under multicall send one pre-check and one post-check, not 32', async () => {
