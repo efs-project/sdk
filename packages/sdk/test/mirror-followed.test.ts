@@ -134,6 +134,9 @@ describe('checkMirrorsFollowed', () => {
     expect(err.mirrors[0]?.reason).toMatch(/unrecognized scheme/)
     expect(err.mirrors[1]?.reason).toMatch(/names another chain than 31337/)
     expect(isDefiniteSendRefusal(err)).toBe(true)
+    // Names the one option, and says the file may still be served elsewhere (PM).
+    expect(err.message).toContain('allowUnfollowedMirrors: true')
+    expect(err.message).toMatch(/router or another reader may still serve/)
   })
 
   it('a bad chainId is a typed InvalidArgument, also from the builder', () => {

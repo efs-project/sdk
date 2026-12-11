@@ -16,12 +16,16 @@ ADR-0023 makes reads skip a `web3://` mirror that names a path, a query or anoth
    - `transportCandidates` with default gateways: none (today `magnet:`) means no read can fetch it.
    - Read options are taken at their most permissive, since they are not known at write time. `bzz://` (needs a Swarm gateway) and `http://` (needs `allowInsecureHttp`) count as followed.
 
-   The write check `checkMirrorsFollowed` (writes/edge.ts) calls it. A test runs a pinned table of vectors through the decision, the builder and a real `fetchVerified` read, and requires that a refused mirror makes no network or chain call at read time and that a followed one reaches its transport.
+   The write check `checkMirrorsFollowed` (writes/edge.ts) calls it.
+
+   A scheme a caller can make readable through a configured way to fetch it counts as followed. Today the hooks are the read options `ipfsGateways`, `arweaveGateways`, `swarmGateways` and `allowInsecureHttp`, so `ipfs://`, `ar://`, `bzz://` and `http://` are followed. There is no hook for `magnet:` or for a custom scheme: `fs.read` takes no caller transport, and `fetchVerified` resolves only the built-in schemes. Its `web3Reader` option lets a direct caller replace the `web3://` reader, but `fs.read` always uses the built-in one. If a transport hook is added, the schemes it covers must count as followed here. A test runs a pinned table of vectors through the decision, the builder and a real `fetchVerified` read, and requires that a refused mirror makes no network or chain call at read time and that a followed one reaches its transport.
 2. `fs.write` with caller mirrors, and the exported `buildFileWriteGraph`, refuse with `MirrorsNotFollowed` (code `MirrorsNotFollowed`) when the SDK follows none of the mirrors. The refusal comes before anything is sent: in `fs.write`, before any RPC (the chain check, the planning reads and the transport lookups), so no read failure can mask it. `error.mirrors` names each mirror with the same reason a read reports in `EfsFile.skippedMirrors`. The code is a definite send refusal.
-3. One explicit escape: `allowUnfollowedMirrors: true` (on `WriteOptions` and the builder input), for publishing for the router or other clients only. The receipt then carries `sdkCannotReadBack: true`.
+3. One explicit escape: `allowUnfollowedMirrors: true` (on `WriteOptions` and the builder input), for publishing for the router or other clients only. The receipt then carries `sdkCannotReadBack: true`. This is not a scheme denylist: no scheme is rejected; the SDK only declines, by default, to publish what it cannot read back. The refusal's message names the option and says the router or another reader may still serve the file.
 4. Whenever a write publishes any mirror the SDK will not follow, the receipt lists it in `unfollowedMirrors`, with its reason, even when another mirror keeps the file readable.
 5. The builder takes the deployment's `chainId` (`fs.write` passes it). Without it, a `:<digits>` suffix counts as another chain, as in the reader.
 6. `efs.mirrors.add` is not refused. It is meant for adding to a file that already has mirrors, and checking whether any of those are followed would cost a read of the existing mirrors; that is not done. So `add` of an unfollowed mirror followed by `mirrors.remove` of the last followed one can still strand a file (logged in `docs/plans/follow-ups.md`). It is not silent: its receipt names such a mirror in `unfollowedMirrors`, with the reader's reason, from the same check.
+
+7. The Solidity SDK (`EFSWriter`) has no such check, and will not get one. A v1 contract cannot know what an off-chain SDK follows; its callers are told in this ADR.
 
 ## Consequences
 

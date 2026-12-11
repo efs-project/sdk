@@ -507,7 +507,7 @@ export class MirrorsNotFollowed extends EfsError {
   readonly mirrors: readonly { readonly uri: string; readonly reason: string }[]
   constructor(verb: string, mirrors: readonly { uri: string; reason: string }[]) {
     super(
-      `${verb}: refused before sending anything. The SDK's reads follow none of this write's mirrors, so the file would confirm on chain and never read back through the SDK. Add a mirror the SDK reads, or pass \`allowUnfollowedMirrors: true\` to publish for the router or other clients only.`,
+      `${verb}: refused before sending anything. The SDK's reads follow none of this write's mirrors, so the file would confirm on chain and never read back through the SDK. The router or another reader may still serve the file. Add a mirror the SDK reads, or pass \`allowUnfollowedMirrors: true\` to publish anyway.`,
       {
         code: 'MirrorsNotFollowed',
         details: mirrors.map((m) => `- ${m.reason}`).join('\n'),
