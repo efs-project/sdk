@@ -209,6 +209,41 @@ export function parseWeb3Uri(uri: string): Address {
 }
 
 /**
+ * The ONE rule for which `web3://` mirrors the SDK does not follow (ADR-0023):
+ * returns the {@link Web3MirrorSkippedError} {@link readWeb3Bytes} would throw for
+ * `uri`, or `undefined` when the read would go ahead. The write preflight calls
+ * this same function, so a write can never accept, as its only mirrors, mirrors
+ * the read then skips.
+ *
+ * Pure: no RPC. `chainId` is the deployment's chain; without it, any `:<digits>`
+ * chain suffix counts as another chain.
+ *
+ * @throws {Web3ReadError} when `uri` is not a `web3://<20-byte address>` locator.
+ * @throws {RangeError} when `chainId` is not a non-negative safe integer.
+ */
+export function web3MirrorSkip(
+  uri: string,
+  chainId: number | undefined,
+): Web3MirrorSkippedError | undefined {
+  const target = classifyWeb3Uri(uri, chainId)
+  if (target.notLocal === 'path-or-query') {
+    return new Web3MirrorSkippedError(
+      'path-or-query',
+      `${summarizeUri(uri).slice(0, 64)} names a path or query on its target; this SDK reads only the store itself`,
+    )
+  }
+  if (target.notLocal === 'other-chain') {
+    return new Web3MirrorSkippedError(
+      'other-chain',
+      chainId === undefined
+        ? `${summarizeUri(uri).slice(0, 64)} names a chain, and this read was given no chainId to compare it with`
+        : `${summarizeUri(uri).slice(0, 64)} names another chain than ${chainId}`,
+    )
+  }
+  return undefined
+}
+
+/**
  * Read the bytes of a `web3://`-stored file via the chunk manager. Reads
  * `chunkCount()`, then for each chunk `chunkAddress(i)` + `getCode(addr)`, strips the
  * leading SSTORE2 `0x00` STOP byte, and concatenates. Matches the router's read.
@@ -248,21 +283,9 @@ export async function readWeb3Bytes(
   // Never read the address's code for a mirror the router would not serve from it either
   // (contracts#74): a path or query names a resource the target serves through its own
   // ERC-5219 request(), and another chain's address is not this chain's contract.
+  const skip = web3MirrorSkip(uri, chainId)
+  if (skip !== undefined) throw skip
   const target = classifyWeb3Uri(uri, chainId)
-  if (target.notLocal === 'path-or-query') {
-    throw new Web3MirrorSkippedError(
-      'path-or-query',
-      `${summarizeUri(uri).slice(0, 64)} names a path or query on its target; this SDK reads only the store itself`,
-    )
-  }
-  if (target.notLocal === 'other-chain') {
-    throw new Web3MirrorSkippedError(
-      'other-chain',
-      chainId === undefined
-        ? `${summarizeUri(uri).slice(0, 64)} names a chain, and this read was given no chainId to compare it with`
-        : `${summarizeUri(uri).slice(0, 64)} names another chain than ${chainId}`,
-    )
-  }
   const manager = target.address
 
   // chunkCount() — the router probes this to detect EIP-7617 chunking (it

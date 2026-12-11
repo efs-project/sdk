@@ -74,6 +74,10 @@ export type EfsErrorCode =
   | 'MissingTransport'
   /** A caller argument violated a documented bound (e.g. directory-query caps). */
   | 'InvalidArgument'
+  /** A write was refused before anything was sent: the SDK's reads follow none of its
+   * mirrors (ADR-0023), so it would confirm and never read back through the SDK.
+   * See {@link MirrorsNotFollowed}. */
+  | 'MirrorsNotFollowed'
   /** A read ref / write client targets a chain other than the resolved EFS deployment's
    * (cross-chain read of a `DataRef`, or a wallet/public-client chain mismatch on write).
    * Fail-closed: same-named contracts on another chain would silently read/write wrong. */
@@ -487,6 +491,32 @@ export class ContentHashMismatch extends EfsError {
   }
 }
 
+/** A write was refused BEFORE anything was sent because the SDK's own reads would
+ * follow none of its mirrors (ADR-0023: a `web3://` mirror naming a path, a query or
+ * another chain is never read from the address's code). The file would confirm on
+ * chain and every `fs.read` would then fail `AllMirrorsFailed` — the
+ * confirms-but-unreadable shape. `mirrors` names each mirror and why it is not
+ * followed (the same reason a read reports in `EfsFile.skippedMirrors`).
+ *
+ * Add a mirror the SDK reads (the default on-chain store, `ipfs://`, `ar://`,
+ * `https://`, a bare same-chain `web3://<address>`), or pass
+ * `allowUnfollowedMirrors: true` when publishing for the router or other clients
+ * only; the receipt then says the SDK cannot read the file back. */
+export class MirrorsNotFollowed extends EfsError {
+  override name = 'MirrorsNotFollowed'
+  readonly mirrors: readonly { readonly uri: string; readonly reason: string }[]
+  constructor(verb: string, mirrors: readonly { uri: string; reason: string }[]) {
+    super(
+      `${verb}: refused before sending anything. The SDK's reads follow none of this write's mirrors, so the file would confirm on chain and never read back through the SDK. Add a mirror the SDK reads, or pass \`allowUnfollowedMirrors: true\` to publish for the router or other clients only.`,
+      {
+        code: 'MirrorsNotFollowed',
+        details: mirrors.map((m) => `- ${m.reason}`).join('\n'),
+      },
+    )
+    this.mirrors = mirrors.map((m) => ({ uri: m.uri, reason: m.reason }))
+  }
+}
+
 /** The attester's `contentHash` claim is not a well-formed hash — an authoring bug,
  * not content tampering. Thrown by the fail-closed value sugar; the {@link EfsFile}
  * path reports `verification:'malformed-claim'`. */
@@ -656,6 +686,7 @@ const DEFINITE_SEND_REFUSALS: ReadonlySet<string> = new Set([
   // Our OWN pre-send guards — the send never happened at all.
   'WrongChain',
   'InvalidArgument',
+  'MirrorsNotFollowed',
   'WalletRequired',
   // NOTE (r3741791441): `RpcError` is deliberately ABSENT. A JSON-RPC error
   // response proves only that the node ANSWERED — not that nothing was

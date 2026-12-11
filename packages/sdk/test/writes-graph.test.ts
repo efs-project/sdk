@@ -4,6 +4,8 @@ import type { EfsSchemaUIDs } from '../src/chain/deployments.js'
 import { hashContent } from '../src/content/hash.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
+import { MirrorsNotFollowed } from '../src/errors.js'
+import { web3MirrorSkip } from '../src/mirror/web3.js'
 import {
   type PlannedAttestation,
   REF,
@@ -930,5 +932,69 @@ describe('folder-visibility TAGs (overview.md step 7; specs/02 §4a; ADR-0038/00
     const targets = tags.map((t) => (isSymbolicRef(t.refUID) ? t.refUID.ref : t.refUID))
     expect(targets).not.toContain(REF.FILE_ANCHOR)
     expect(targets).toEqual([EX1])
+  })
+})
+
+describe('byte-plan builder: mirrors the SDK would not read back (ADR-0023)', () => {
+  const bytes = new Uint8Array([1, 2, 3])
+  const good = { ...baseInput, content: { kind: 'bytes' as const, bytes } }
+  const STORE = '0x00000000000000000000000000000000000057a1'
+  const m = (uri: string) => ({ uri, transportDefinition: TRANSPORT })
+
+  it('REFUSES a plan whose only mirror is a path mirror', () => {
+    expect(() =>
+      buildFileWriteGraph({ ...good, chainId: 31337, mirrors: [m(`web3://${STORE}/logo.png`)] }),
+    ).toThrowError(MirrorsNotFollowed)
+  })
+
+  it('builds when one mirror is followed', () => {
+    const plan = buildFileWriteGraph({
+      ...good,
+      chainId: 31337,
+      mirrors: [m(`web3://${STORE}/logo.png`), baseInput.mirrors[0]!],
+    })
+    expect(plan.attestations.length).toBeGreaterThan(0)
+  })
+
+  it('without chainId, a chain suffix counts as another chain, as in the reader', () => {
+    expect(() =>
+      buildFileWriteGraph({ ...good, mirrors: [m(`web3://${STORE}:31337`)] }),
+    ).toThrowError(MirrorsNotFollowed)
+    expect(() =>
+      buildFileWriteGraph({ ...good, chainId: 31337, mirrors: [m(`web3://${STORE}:31337`)] }),
+    ).not.toThrow()
+  })
+
+  it('allowUnfollowedMirrors builds the plan anyway', () => {
+    expect(() =>
+      buildFileWriteGraph({
+        ...good,
+        chainId: 31337,
+        allowUnfollowedMirrors: true,
+        mirrors: [m(`web3://${STORE}/logo.png`)],
+      }),
+    ).not.toThrow()
+  })
+
+  it('the refusal agrees with the reader on every parity vector (one shared rule)', () => {
+    // Router vectors from ADR-0023 / web3-read.test.ts: the plan is refused exactly
+    // when the reader's own skip rule (web3MirrorSkip) says it would not follow.
+    const vectors = [
+      `web3://${STORE}`,
+      `web3://${STORE}/`, // lone trailing slash: local
+      `web3://${STORE}?`, // lone query mark: local
+      `web3://${STORE}/logo.png`, // path mirror
+      `web3://${STORE}?x=1`, // query
+      `web3://${STORE}:1`, // cross-chain
+      `web3://${STORE}:31337`, // same chain
+      `web3://${STORE}:31337/logo.png`, // same chain + path
+      `web3://${STORE}:`, // colon without digits: local
+    ]
+    for (const uri of vectors) {
+      const skipped = web3MirrorSkip(uri, 31337) !== undefined
+      const build = () => buildFileWriteGraph({ ...good, chainId: 31337, mirrors: [m(uri)] })
+      if (skipped) expect(build, uri).toThrowError(MirrorsNotFollowed)
+      else expect(build, uri).not.toThrow()
+    }
   })
 })

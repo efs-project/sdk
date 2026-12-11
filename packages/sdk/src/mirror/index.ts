@@ -39,6 +39,7 @@ export {
   readWeb3Bytes,
   parseWeb3Uri,
   classifyWeb3Uri,
+  web3MirrorSkip,
   Web3ReadError,
   Web3MirrorSkippedError,
   type Web3ReadClient,

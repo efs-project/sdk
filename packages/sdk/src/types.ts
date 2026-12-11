@@ -444,6 +444,15 @@ export type WriteOptions = {
    */
   mirrors?: readonly string[]
   /**
+   * Send the write even when the SDK's own reads would follow NONE of `mirrors`
+   * (ADR-0023: a `web3://` mirror naming a path, a query or another chain is not
+   * read from the address's code). Without it such a write throws
+   * `MirrorsNotFollowed` before anything is sent. For publishing for the router or
+   * other clients only; the receipt's `sdkCannotReadBack` then says `fs.read` will
+   * not read the file back.
+   */
+  allowUnfollowedMirrors?: boolean
+  /**
    * The on-chain `/transports/<scheme>` anchor UID for the MIRROR's
    * `transportDefinition` field. Overrides the per-scheme lookup in the resolved
    * deployment's `transports` map. Required when the deployment has not recorded
@@ -546,6 +555,14 @@ export type WriteReceipt = {
    * required (the wrong-UID-kind bug the brands exist to catch). The file's content
    * identity is {@link WriteReceipt.data} (`data.uid: DataUID`), not a step. */
   steps: Array<{ id: string; uid?: Hex; done: boolean }>
+  /** Mirrors this write published that the SDK's reads will not follow (ADR-0023),
+   * each with the reason a read reports in `EfsFile.skippedMirrors`. Absent when
+   * the SDK follows every mirror. */
+  unfollowedMirrors?: readonly SkippedMirror[]
+  /** `true` when the SDK follows NONE of this write's mirrors (only possible with
+   * `allowUnfollowedMirrors`): the file is on chain, but `fs.read` cannot read it
+   * back. The router or another client may still serve it. */
+  sdkCannotReadBack?: true
   signatureCount: number
   mechanism: WriteMechanism
   /** Lifecycle status; `'partial'`/`'reverted'` flag a half-written file. */

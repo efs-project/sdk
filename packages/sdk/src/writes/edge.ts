@@ -45,7 +45,7 @@ import type { EfsSchemaUIDs } from '../chain/deployments.js'
 import { asContentHash } from '../content/hash.js'
 import { SchemaEncoder } from '../eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../eas/schemas.js'
-import { EfsError, InvalidListConfig } from '../errors.js'
+import { EfsError, InvalidListConfig, MirrorsNotFollowed } from '../errors.js'
 import {
   TRANSPORT,
   UnsupportedUriError,
@@ -56,7 +56,7 @@ import {
   summarizeUri,
   uriScheme,
 } from '../mirror/transport.js'
-import { Web3ReadError, parseWeb3Uri } from '../mirror/web3.js'
+import { Web3ReadError, parseWeb3Uri, web3MirrorSkip } from '../mirror/web3.js'
 import type { CanonicalName } from '../names/segment.js'
 import type { ListTargetType } from '../types.js'
 import { type FileWriteGraph, type PlannedAttestation, ZERO_ADDRESS, ZERO_UID } from './graph.js'
@@ -936,4 +936,34 @@ export function validateMirrorUri(uri: string, verb: string): void {
       throw err
     }
   }
+}
+
+/**
+ * Refuse a write whose mirrors the SDK's own reads would follow NONE of (ADR-0023).
+ * Uses {@link web3MirrorSkip}, the same rule `readWeb3Bytes` applies, so the write and
+ * the read can never disagree on which mirrors count. Only a `web3://` mirror naming a
+ * path, a query or another chain is "not followed"; every other mirror counts as
+ * followed here (whether a gateway answers is a read-time matter).
+ *
+ * Pure. Call it after {@link validateMirrorUri} for every URI, before anything is sent.
+ *
+ * @returns the mirrors the SDK will not follow (empty when it follows all of them).
+ * @throws {MirrorsNotFollowed} when it follows none and `allowUnfollowed` is not set.
+ */
+export function checkMirrorsFollowed(
+  uris: readonly string[],
+  chainId: number | undefined,
+  allowUnfollowed: boolean | undefined,
+  verb: string,
+): { uri: string; reason: string }[] {
+  const unfollowed: { uri: string; reason: string }[] = []
+  for (const uri of uris) {
+    if (uriScheme(uri) !== 'web3') continue
+    const skip = web3MirrorSkip(uri, chainId)
+    if (skip !== undefined) unfollowed.push({ uri, reason: skip.message })
+  }
+  if (uris.length > 0 && unfollowed.length === uris.length && allowUnfollowed !== true) {
+    throw new MirrorsNotFollowed(verb, unfollowed)
+  }
+  return unfollowed
 }
