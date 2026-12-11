@@ -662,6 +662,55 @@ describe('writeFileTier1 — mirrors the SDK would not read back (ADR-0023)', ()
     expect(receipt.unfollowedMirrors?.map((m) => m.uri)).toEqual([PATH_MIRROR])
   })
 
+  it('REFUSES magnet-only and custom-scheme-only writes: no SDK read can fetch them', async () => {
+    for (const uri of [`magnet:?xt=urn:btih:${'c'.repeat(40)}`, 'myproto://anything']) {
+      const { ctx, sent } = makeCtx({ transports: {} })
+      const err = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+        mirrors: [uri],
+        transportDefinition: uid(0x999),
+      }).catch((e: unknown) => e)
+      expect(err, uri).toBeInstanceOf(MirrorsNotFollowed)
+      expect(sent).toHaveLength(0)
+    }
+  })
+
+  it('refuses BEFORE any RPC: no chain check, no planning read, no transport lookup', async () => {
+    const { ctx } = makeCtx()
+    let rpc = 0
+    const counting = {
+      ...ctx,
+      assertChain: async () => {
+        rpc++
+      },
+      publicClient: new Proxy(ctx.publicClient, {
+        get(target, prop, recv) {
+          const v = Reflect.get(target, prop, recv)
+          return typeof v === 'function'
+            ? (...a: unknown[]) => {
+                rpc++
+                return (v as (...x: unknown[]) => unknown).apply(target, a)
+              }
+            : v
+        },
+      }),
+    }
+    const err = await writeFileTier1('/docs/readme.md', CONTENT, counting, {
+      mirrors: [PATH_MIRROR],
+    }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(MirrorsNotFollowed)
+    expect(rpc).toBe(0)
+  })
+
+  it('allowUnfollowedMirrors with a mixed set: sent, the unfollowed one listed, still readable', async () => {
+    const { ctx } = makeCtx()
+    const receipt = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+      mirrors: [OTHER_CHAIN, IPFS],
+      allowUnfollowedMirrors: true,
+    })
+    expect(receipt.unfollowedMirrors?.map((m) => m.uri)).toEqual([OTHER_CHAIN])
+    expect(receipt.sdkCannotReadBack).toBeUndefined()
+  })
+
   it('the default on-chain store is always followed (no note on the receipt)', async () => {
     const { ctx } = makeCtx()
     const receipt = await writeFileTier1('/docs/readme.md', CONTENT, ctx)

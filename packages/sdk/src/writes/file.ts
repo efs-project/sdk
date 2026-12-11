@@ -176,8 +176,6 @@ export async function resolveMirrors(
   /** The COMPLETED (irreversible) on-chain storage, when the auto-store path ran —
    * threaded onto attestation-phase partial errors so a retry reuses it. */
   storage?: CompletedOnchainStorage
-  /** Caller mirrors the SDK's reads will not follow (ADR-0023); empty otherwise. */
-  unfollowedMirrors: { uri: string; reason: string }[]
 }> {
   const { deployment } = ctx
 
@@ -202,22 +200,13 @@ export async function resolveMirrors(
   //    must label each MIRROR with its own /transports/<scheme> anchor, not the first
   //    URI's. (An explicit `opts.transportDefinition` still wins for every entry.)
   if (opts?.mirrors !== undefined) {
-    // Every URI is validated, then the whole set is checked for read-back, BEFORE any
-    // transport lookup: a write the SDK could never read back is refused up front.
     // Per element (not just a non-empty array): an explicit `opts.transportDefinition`
     // makes `transportDefinitionFor` return before the scheme check, so an empty OR
     // oversized URI would otherwise map into the MIRROR plan — MirrorResolver rejects
     // both, and in `fs.write` that L2 revert lands AFTER the L1 DATA has mined,
     // orphaning a partial write. Fail closed first.
     for (const uri of opts.mirrors) validateMirrorUri(uri, 'EFS write')
-    const unfollowedMirrors = checkMirrorsFollowed(
-      opts.mirrors,
-      deployment.chainId,
-      opts.allowUnfollowedMirrors,
-      'EFS write',
-    )
     return {
-      unfollowedMirrors,
       storageTxCount: 0, // caller hosts the bytes — the SDK sends no storage tx
       mirrors: await Promise.all(
         opts.mirrors.map(async (uri) => {
@@ -298,7 +287,6 @@ export async function resolveMirrors(
   // carry the completed (irreversible) storage so attestation-phase failures preserve it.
   return {
     mirrors: [{ uri: web3Uri, transportDefinition }],
-    unfollowedMirrors: [], // a bare same-chain web3://<manager>: always followed
     storageTxCount: txHashes.length,
     storage: { web3Uri, chunkManager, chunkAddress, txHashes },
   }
@@ -443,6 +431,21 @@ export async function writeFileTier1(
   // so the DATA layer mines on the deployment chain and the dependent anchor/MIRROR layer
   // reverts. Fail closed before any planning read informs the plan. (storeOnchain + the
   // layered submitter re-assert again before each of their own txs.)
+  // READ-BACK (ADR-0025), before any RPC: refuse caller mirrors the SDK's reads would
+  // follow none of. Pure, so it runs ahead of the planning reads and no read failure
+  // can mask it. (The default on-chain store, a bare same-chain web3://<manager>, is
+  // always followed.)
+  let unfollowedMirrors: { uri: string; reason: string }[] = []
+  if (opts?.mirrors !== undefined && opts.mirrors.length > 0) {
+    for (const uri of opts.mirrors) validateMirrorUri(uri, 'EFS write')
+    unfollowedMirrors = checkMirrorsFollowed(
+      opts.mirrors,
+      deployment.chainId,
+      opts.allowUnfollowedMirrors,
+      'EFS write',
+    )
+  }
+
   await ctx.assertChain?.()
 
   // 1. Content identity (specs/10: canonical f1220… multihash) + size.
@@ -532,11 +535,7 @@ export async function writeFileTier1(
   // on-chain (SSTORE2) and yields a web3:// mirror — the zero-infra default, and the
   // FIRST irreversible step. Abort-check immediately before it.
   opts?.signal?.throwIfAborted()
-  const { mirrors, storageTxCount, storage, unfollowedMirrors } = await resolveMirrors(
-    content,
-    ctx,
-    opts,
-  )
+  const { mirrors, storageTxCount, storage } = await resolveMirrors(content, ctx, opts)
 
   // 4. Build the pure write plan (the 9-schema, layered attestation DAG).
   const plan = buildFileWriteGraph({
@@ -635,14 +634,9 @@ export async function writeFileTier1(
   // blind fs.write retry (rejected first EAS prompt, chain drift, layer
   // failure) would deploy duplicates. With `storage` attached, recovery passes
   // `storage.web3Uri` as an explicit mirror and pays zero storage gas.
+  let receipt: WriteReceipt
   try {
-    const receipt = await submitter.submit(plan, submitterCtx)
-    // Say in the result what the SDK will not read back (ADR-0023).
-    if (unfollowedMirrors.length > 0) {
-      receipt.unfollowedMirrors = unfollowedMirrors
-      if (unfollowedMirrors.length === mirrors.length) receipt.sdkCannotReadBack = true
-    }
-    return receipt
+    receipt = await submitter.submit(plan, submitterCtx)
   } catch (err) {
     if (storage !== undefined) {
       if (
@@ -671,6 +665,14 @@ export async function writeFileTier1(
       }
     }
     throw err
+  }
+  // Say in the result what the SDK will not read back (ADR-0025). A new object,
+  // after the try: the submitter's receipt is never mutated.
+  if (unfollowedMirrors.length === 0) return receipt
+  return {
+    ...receipt,
+    unfollowedMirrors,
+    ...(unfollowedMirrors.length === mirrors.length ? { sdkCannotReadBack: true as const } : {}),
   }
 }
 

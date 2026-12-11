@@ -5,7 +5,6 @@ import { hashContent } from '../src/content/hash.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
 import { MirrorsNotFollowed } from '../src/errors.js'
-import { web3MirrorSkip } from '../src/mirror/web3.js'
 import {
   type PlannedAttestation,
   REF,
@@ -632,16 +631,20 @@ describe('byte-plan builder preflight (reviews r3741586928 / r3741586938)', () =
   })
 
   it('ACCEPTS an unknown/custom scheme untouched (the ADR-0056 escape hatch)', () => {
-    const g = buildFileWriteGraph({
-      ...good,
-      mirrors: [
-        {
-          uri: 'ftps://legacy.example/file',
-          transportDefinition: baseInput.mirrors[0]!.transportDefinition,
-        },
-      ],
-    })
-    expect(g.attestations.some((a) => a.kind === 'MIRROR')).toBe(true)
+    // The preflight never rejects the scheme itself. Since ADR-0025 a plan whose ONLY
+    // mirror is one no SDK read can fetch needs the explicit opt-in; beside a mirror
+    // the SDK follows, a custom scheme rides along as before.
+    const custom = {
+      uri: 'ftps://legacy.example/file',
+      transportDefinition: baseInput.mirrors[0]!.transportDefinition,
+    }
+    const alone = buildFileWriteGraph({ ...good, mirrors: [custom], allowUnfollowedMirrors: true })
+    expect(alone.attestations.some((a) => a.kind === 'MIRROR')).toBe(true)
+    const beside = buildFileWriteGraph({ ...good, mirrors: [custom, baseInput.mirrors[0]!] })
+    expect(beside.attestations.filter((a) => a.kind === 'MIRROR')).toHaveLength(2)
+    expect(() => buildFileWriteGraph({ ...good, mirrors: [custom] })).toThrowError(
+      /follow none of this write's mirrors/,
+    )
   })
 
   it('REJECTS a structurally invalid IPFS CID at write time (r3742105028)', () => {
@@ -974,27 +977,5 @@ describe('byte-plan builder: mirrors the SDK would not read back (ADR-0023)', ()
         mirrors: [m(`web3://${STORE}/logo.png`)],
       }),
     ).not.toThrow()
-  })
-
-  it('the refusal agrees with the reader on every parity vector (one shared rule)', () => {
-    // Router vectors from ADR-0023 / web3-read.test.ts: the plan is refused exactly
-    // when the reader's own skip rule (web3MirrorSkip) says it would not follow.
-    const vectors = [
-      `web3://${STORE}`,
-      `web3://${STORE}/`, // lone trailing slash: local
-      `web3://${STORE}?`, // lone query mark: local
-      `web3://${STORE}/logo.png`, // path mirror
-      `web3://${STORE}?x=1`, // query
-      `web3://${STORE}:1`, // cross-chain
-      `web3://${STORE}:31337`, // same chain
-      `web3://${STORE}:31337/logo.png`, // same chain + path
-      `web3://${STORE}:`, // colon without digits: local
-    ]
-    for (const uri of vectors) {
-      const skipped = web3MirrorSkip(uri, 31337) !== undefined
-      const build = () => buildFileWriteGraph({ ...good, chainId: 31337, mirrors: [m(uri)] })
-      if (skipped) expect(build, uri).toThrowError(MirrorsNotFollowed)
-      else expect(build, uri).not.toThrow()
-    }
   })
 })

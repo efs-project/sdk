@@ -46,6 +46,7 @@ import { asContentHash } from '../content/hash.js'
 import { SchemaEncoder } from '../eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../eas/schemas.js'
 import { EfsError, InvalidListConfig, MirrorsNotFollowed } from '../errors.js'
+import { mirrorNotFollowedReason } from '../mirror/fetch.js'
 import {
   TRANSPORT,
   UnsupportedUriError,
@@ -56,7 +57,7 @@ import {
   summarizeUri,
   uriScheme,
 } from '../mirror/transport.js'
-import { Web3ReadError, parseWeb3Uri, web3MirrorSkip } from '../mirror/web3.js'
+import { Web3ReadError, parseWeb3Uri } from '../mirror/web3.js'
 import type { CanonicalName } from '../names/segment.js'
 import type { ListTargetType } from '../types.js'
 import { type FileWriteGraph, type PlannedAttestation, ZERO_ADDRESS, ZERO_UID } from './graph.js'
@@ -939,16 +940,18 @@ export function validateMirrorUri(uri: string, verb: string): void {
 }
 
 /**
- * Refuse a write whose mirrors the SDK's own reads would follow NONE of (ADR-0023).
- * Uses {@link web3MirrorSkip}, the same rule `readWeb3Bytes` applies, so the write and
- * the read can never disagree on which mirrors count. Only a `web3://` mirror naming a
- * path, a query or another chain is "not followed"; every other mirror counts as
- * followed here (whether a gateway answers is a read-time matter).
+ * Refuse a write whose mirrors the SDK's own reads would follow NONE of (ADR-0025).
+ * Each mirror is judged by {@link mirrorNotFollowedReason}, the reader's own per-mirror
+ * decision: a `web3://` mirror naming a path, a query or another chain (ADR-0023), an
+ * unknown scheme, or a transport with no read path (`magnet:`). Mirrors that depend on
+ * read options (`bzz://` gateways, `http://`) count as followed.
  *
  * Pure. Call it after {@link validateMirrorUri} for every URI, before anything is sent.
  *
- * @returns the mirrors the SDK will not follow (empty when it follows all of them).
+ * @returns the mirrors the SDK will not follow (empty when it follows all of them),
+ *   each as `{ uri: summarizeUri(uri), reason }`.
  * @throws {MirrorsNotFollowed} when it follows none and `allowUnfollowed` is not set.
+ * @throws {EfsError} `InvalidArgument` when `chainId` is not a non-negative safe integer.
  */
 export function checkMirrorsFollowed(
   uris: readonly string[],
@@ -956,11 +959,16 @@ export function checkMirrorsFollowed(
   allowUnfollowed: boolean | undefined,
   verb: string,
 ): { uri: string; reason: string }[] {
+  if (chainId !== undefined && !(Number.isSafeInteger(chainId) && chainId >= 0)) {
+    throw new EfsError(
+      `${verb}: \`chainId\` must be a non-negative safe integer (got ${String(chainId)}).`,
+      { code: 'InvalidArgument' },
+    )
+  }
   const unfollowed: { uri: string; reason: string }[] = []
   for (const uri of uris) {
-    if (uriScheme(uri) !== 'web3') continue
-    const skip = web3MirrorSkip(uri, chainId)
-    if (skip !== undefined) unfollowed.push({ uri, reason: skip.message })
+    const reason = mirrorNotFollowedReason(uri, chainId)
+    if (reason !== undefined) unfollowed.push({ uri: summarizeUri(uri), reason })
   }
   if (uris.length > 0 && unfollowed.length === uris.length && allowUnfollowed !== true) {
     throw new MirrorsNotFollowed(verb, unfollowed)

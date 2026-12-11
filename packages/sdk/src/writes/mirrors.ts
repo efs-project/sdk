@@ -167,9 +167,10 @@ export interface MirrorsNs {
   /** Publish one MIRROR (retrieval method) on an existing `dataUID`. ONE signature.
    * Resolves the transport anchor from `opts.transport` (explicit) or the URI scheme;
    * throws `MissingTransport` if neither resolves. Does NOT supersede prior mirrors.
-   * A `web3://` mirror the SDK's reads will not follow (ADR-0023: a path, a query or
-   * another chain) is still published, since the file keeps its other mirrors, and the
-   * receipt names it in `unfollowedMirrors` with the reader's reason (ADR-0025). */
+   * A mirror the SDK's reads will not follow (`mirrorNotFollowedReason`: a `web3://`
+   * path, query or other chain, `magnet:`, a custom scheme) is still published, and the
+   * receipt names it in `unfollowedMirrors` with the reader's reason. `add` does not
+   * check the file's other mirrors (ADR-0025 §6). */
   add(dataUID: Hex, opts: MirrorAddOptions): Promise<WriteReceipt>
   /** Revoke a MIRROR by its attestation UID (via `efs.eas.revoke`, MIRROR schema). */
   remove(mirrorUID: Hex): Promise<Hex>
@@ -224,12 +225,11 @@ export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
       )
       // Not refused (ADR-0025 §6: the file already has its own mirrors), but never
       // silent: the receipt names a mirror the SDK's reads will not follow, with the
-      // reader's own reason (the same rule, `web3MirrorSkip`).
+      // reader's own reason (the same rule, `mirrorNotFollowedReason`).
       const unfollowed = checkMirrorsFollowed([opts.uri], dep.chainId, true, 'efs.mirrors.add')
       const plan = buildMirrorPlan(dep.schemas, dataUID, transportDefinition, opts.uri)
       const receipt = await submitEdgePlan(plan, ctx)
-      if (unfollowed.length > 0) receipt.unfollowedMirrors = unfollowed
-      return receipt
+      return unfollowed.length > 0 ? { ...receipt, unfollowedMirrors: unfollowed } : receipt
     },
 
     remove: async (mirrorUID) => {

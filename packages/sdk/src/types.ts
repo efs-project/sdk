@@ -445,8 +445,8 @@ export type WriteOptions = {
   mirrors?: readonly string[]
   /**
    * Send the write even when the SDK's own reads would follow NONE of `mirrors`
-   * (ADR-0023: a `web3://` mirror naming a path, a query or another chain is not
-   * read from the address's code). Without it such a write throws
+   * (`mirrorNotFollowedReason`: a `web3://` mirror naming a path, a query or another
+   * chain, `magnet:`, or a custom scheme; ADR-0025). Without it such a write throws
    * `MirrorsNotFollowed` before anything is sent. For publishing for the router or
    * other clients only; the receipt's `sdkCannotReadBack` then says `fs.read` will
    * not read the file back.

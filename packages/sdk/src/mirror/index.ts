@@ -25,6 +25,7 @@ export {
 
 export {
   fetchVerified,
+  mirrorNotFollowedReason,
   AllMirrorsFailedError,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_MAX_BYTES,

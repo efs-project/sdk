@@ -43,7 +43,7 @@ contracts#74 changed `EFSRouter` to stop reading such mirrors. Its rule (`_web3U
   - an optional `skippedMirrors` on `EfsFile`.
 - Behaviour change for a direct `readWeb3Bytes` caller: a path/query URI, or any chain suffix without a matching `chainId`, now throws instead of reading the address.
 - A file whose only mirrors are path, query or cross-chain `web3://` URIs does not read through the SDK. The router redirects such a file instead, so the two still differ there.
-- Writes are unchanged: `MirrorResolver` accepts these URIs, the router redirects them, and the write preflight still parses only the address. So a write whose only mirrors are ones the SDK skips confirms and then never reads back through the SDK (the router still serves it). ADR-0025 now refuses such writes unless the caller opts in.
+- This ADR changes reads only. `MirrorResolver` accepts these URIs and the router redirects them, so a write whose only mirrors the SDK skips would confirm and never read back through the SDK. ADR-0025 refuses such writes unless the caller opts in.
 - `Web3ReadError.name` is now typed `string`, not the literal `'Web3ReadError'`, so the subclass can name itself. Code that tells errors apart by `name` sees `Web3MirrorSkippedError` for a skip; `instanceof Web3ReadError` still matches both.
 
 ## Alternatives considered

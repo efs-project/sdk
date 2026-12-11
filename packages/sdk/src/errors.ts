@@ -492,8 +492,8 @@ export class ContentHashMismatch extends EfsError {
 }
 
 /** A write was refused BEFORE anything was sent because the SDK's own reads would
- * follow none of its mirrors (ADR-0023: a `web3://` mirror naming a path, a query or
- * another chain is never read from the address's code). The file would confirm on
+ * follow none of its mirrors (ADR-0025, `mirrorNotFollowedReason`: a `web3://` mirror
+ * naming a path, a query or another chain, `magnet:`, or a custom scheme). The file would confirm on
  * chain and every `fs.read` would then fail `AllMirrorsFailed` — the
  * confirms-but-unreadable shape. `mirrors` names each mirror and why it is not
  * followed (the same reason a read reports in `EfsFile.skippedMirrors`).
