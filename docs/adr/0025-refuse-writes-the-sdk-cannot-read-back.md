@@ -15,7 +15,7 @@ ADR-0023 makes reads skip a `web3://` mirror that names a path, a query or anoth
 3. One explicit escape: `allowUnfollowedMirrors: true` (on `WriteOptions` and the builder input), for publishing for the router or other clients only. The receipt then carries `sdkCannotReadBack: true`.
 4. Whenever a write publishes any mirror the SDK will not follow, the receipt lists it in `unfollowedMirrors`, with its reason, even when another mirror keeps the file readable.
 5. The builder takes the deployment's `chainId` (`fs.write` passes it). Without it, a `:<digits>` suffix counts as another chain, as in the reader.
-6. `efs.mirrors.add` is not refused. It adds one mirror to a file that already has its own, so one unfollowed mirror does not make the file unreadable. Checking would cost a read of the existing mirrors for a case that cannot strand the file.
+6. `efs.mirrors.add` is not refused. It adds one mirror to a file that already has its own, so one unfollowed mirror does not make the file unreadable. Checking would cost a read of the existing mirrors for a case that cannot strand the file. It is not silent either: its receipt names such a mirror in `unfollowedMirrors`, with the reader's reason, from the same check.
 
 ## Consequences
 

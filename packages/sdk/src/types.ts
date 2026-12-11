@@ -556,8 +556,8 @@ export type WriteReceipt = {
    * identity is {@link WriteReceipt.data} (`data.uid: DataUID`), not a step. */
   steps: Array<{ id: string; uid?: Hex; done: boolean }>
   /** Mirrors this write published that the SDK's reads will not follow (ADR-0023),
-   * each with the reason a read reports in `EfsFile.skippedMirrors`. Absent when
-   * the SDK follows every mirror. */
+   * each with the reason a read reports in `EfsFile.skippedMirrors`. Set by
+   * `fs.write` and `efs.mirrors.add`. Absent when the SDK follows every mirror. */
   unfollowedMirrors?: readonly SkippedMirror[]
   /** `true` when the SDK follows NONE of this write's mirrors (only possible with
    * `allowUnfollowedMirrors`): the file is on chain, but `fs.read` cannot read it
