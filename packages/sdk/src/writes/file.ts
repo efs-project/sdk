@@ -369,6 +369,23 @@ export function assertContentBytes(
 }
 
 /**
+ * The pure caller-mirror preflight (ADR-0025): validate each `opts.mirrors` URI, then
+ * refuse the set when the SDK's reads would follow none of it. No RPC, so callers run
+ * it before any read (`fs.write`, `setOverview`). Returns the unfollowed mirrors
+ * (empty with no caller mirrors: the default on-chain store is always followed).
+ *
+ * @throws {MirrorsNotFollowed} / {@link EfsError} `InvalidArgument`, `MissingTransport`.
+ */
+export function preflightCallerMirrors(
+  chainId: number,
+  opts: WriteOptions | undefined,
+): { uri: string; reason: string }[] {
+  if (opts?.mirrors === undefined || opts.mirrors.length === 0) return []
+  for (const uri of opts.mirrors) validateMirrorUri(uri, 'EFS write')
+  return checkMirrorsFollowed(opts.mirrors, chainId, opts.allowUnfollowedMirrors, 'EFS write')
+}
+
+/**
  * Execute a Tier-1 file write end to end. See the module doc for the pipeline.
  *
  * @throws {ParentNotFoundError} the parent folder does not exist and
@@ -435,16 +452,7 @@ export async function writeFileTier1(
   // follow none of. Pure, so it runs ahead of the planning reads and no read failure
   // can mask it. (The default on-chain store, a bare same-chain web3://<manager>, is
   // always followed.)
-  let unfollowedMirrors: { uri: string; reason: string }[] = []
-  if (opts?.mirrors !== undefined && opts.mirrors.length > 0) {
-    for (const uri of opts.mirrors) validateMirrorUri(uri, 'EFS write')
-    unfollowedMirrors = checkMirrorsFollowed(
-      opts.mirrors,
-      deployment.chainId,
-      opts.allowUnfollowedMirrors,
-      'EFS write',
-    )
-  }
+  const unfollowedMirrors = preflightCallerMirrors(deployment.chainId, opts)
 
   await ctx.assertChain?.()
 

@@ -496,7 +496,8 @@ export class ContentHashMismatch extends EfsError {
  * naming a path, a query or another chain, `magnet:`, or a custom scheme). The file would confirm on
  * chain and every `fs.read` would then fail `AllMirrorsFailed` — the
  * confirms-but-unreadable shape. `mirrors` names each mirror and why it is not
- * followed (the same reason a read reports in `EfsFile.skippedMirrors`).
+ * followed (for `web3://`, the reason a read reports in `EfsFile.skippedMirrors`; for other
+ * schemes, the failure every read records in its attempt log).
  *
  * Add a mirror the SDK reads (the default on-chain store, `ipfs://`, `ar://`,
  * `https://`, a bare same-chain `web3://<address>`), or pass

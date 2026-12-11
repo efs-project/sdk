@@ -148,12 +148,22 @@ describe('checkMirrorsFollowed', () => {
     )
   })
 
-  it('a data: mirror is followed, and its payload never appears in a reason or uri', () => {
-    const secret = 'S3CRET'.repeat(50)
-    const uri = `data:text/plain,${secret}`
-    expect(mirrorNotFollowedReason(uri, CHAIN)).toBeUndefined()
-    const out = checkMirrorsFollowed([uri, 'myproto://y'], CHAIN, false, 'EFS write')
-    expect(out).toHaveLength(1)
-    expect(JSON.stringify(out)).not.toContain(secret)
+  it('a data: mirror is followed', () => {
+    expect(mirrorNotFollowedReason('data:text/plain,hi', CHAIN)).toBeUndefined()
+  })
+
+  it('a long refused URI is summarized in uri, reason and message, never copied whole', () => {
+    const tail = 'ghijklmnop-'.repeat(80) // well past summarizeUri's cut; no hex runs
+    const uri = `myproto://host/${tail}`
+    const err = (() => {
+      try {
+        build(uri, { chainId: CHAIN })
+      } catch (e) {
+        return e
+      }
+    })() as MirrorsNotFollowed
+    expect(err).toBeInstanceOf(MirrorsNotFollowed)
+    expect(JSON.stringify(err.mirrors)).not.toContain(tail)
+    expect(err.message).not.toContain(tail)
   })
 })

@@ -223,8 +223,8 @@ export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
         opts.uri,
         opts.transport,
       )
-      // Not refused (ADR-0025 §6: the file already has its own mirrors), but never
-      // silent: the receipt names a mirror the SDK's reads will not follow, with the
+      // Not refused (ADR-0025 §6: `add` does not read the file's other mirrors), but
+      // never silent: the receipt names a mirror the SDK's reads will not follow, with the
       // reader's own reason (the same rule, `mirrorNotFollowedReason`).
       const unfollowed = checkMirrorsFollowed([opts.uri], dep.chainId, true, 'efs.mirrors.add')
       const plan = buildMirrorPlan(dep.schemas, dataUID, transportDefinition, opts.uri)

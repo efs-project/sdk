@@ -930,7 +930,7 @@ export function validateMirrorUri(uri: string, verb: string): void {
       }
       if (err instanceof UnsupportedUriError) {
         throw new EfsError(
-          `${verb}: the mirror URI '${summarizeUri(uri)}' is not a valid ${scheme}: locator (${err.message}). MirrorResolver would accept it, but every read would fail to resolve it — fix the URI, or use a custom scheme if this transport is not one the SDK resolves.`,
+          `${verb}: the mirror URI '${summarizeUri(uri)}' is not a valid ${scheme}: locator (${err.message}). MirrorResolver would accept it, but every read would fail to resolve it — fix the URI. (A custom scheme is accepted, but the SDK cannot read it back: on its own it also needs \`allowUnfollowedMirrors: true\`, ADR-0025.)`,
           { code: 'InvalidArgument', cause: err },
         )
       }
@@ -946,11 +946,11 @@ export function validateMirrorUri(uri: string, verb: string): void {
  * unknown scheme, or a transport with no read path (`magnet:`). Mirrors that depend on
  * read options (`bzz://` gateways, `http://`) count as followed.
  *
- * Pure. Call it after {@link validateMirrorUri} for every URI, before anything is sent.
+ * Pure. Call it after @link validateMirrorUrifor every URI, before anything is sent.
  *
  * @returns the mirrors the SDK will not follow (empty when it follows all of them),
  *   each as `{ uri: summarizeUri(uri), reason }`.
- * @throws {MirrorsNotFollowed} when it follows none and `allowUnfollowed` is not set.
+ * @throws MirrorsNotFollowedwhen it follows none and `allowUnfollowed` is not set.
  * @throws {EfsError} `InvalidArgument` when `chainId` is not a non-negative safe integer.
  */
 export function checkMirrorsFollowed(

@@ -534,4 +534,22 @@ describe('setOverview — orchestrator (ADR-0011)', () => {
     expect((err as { code?: string }).code).toBe('WrongChain')
     expect(resolveCalled).toBe(false) // /tags/system resolution never ran
   })
+  it('refuses unfollowed caller mirrors BEFORE any read (ADR-0025)', async () => {
+    let reads = 0
+    const ctx = {
+      deployment: { chainId: 31337 },
+      resolveAnchorPath: async () => {
+        reads++
+        return ZERO // a missing /tags/system must not mask the refusal
+      },
+      assertChain: async () => {
+        reads++
+      },
+    } as unknown as OverviewWriteContext
+    const err = await setOverview('/docs', '# hi', ctx, {
+      mirrors: [`web3://0x${'ab'.repeat(20)}/README.md`],
+    }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('MirrorsNotFollowed')
+    expect(reads).toBe(0)
+  })
 })

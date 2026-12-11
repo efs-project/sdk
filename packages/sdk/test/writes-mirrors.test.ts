@@ -546,7 +546,7 @@ describe('makeMirrorsNs', () => {
     expect(receipt.unfollowedMirrors).toEqual([
       { uri: `web3://${STORE}/logo.png`, reason: expect.stringMatching(/names a path or query/) },
     ])
-    expect(receipt.sdkCannotReadBack).toBeUndefined() // the file keeps its other mirrors
+    expect(receipt.sdkCannotReadBack).toBeUndefined() // add does not read the file's other mirrors (ADR-0025 §6)
     // A bare same-chain store: followed, no note.
     const b = mk()
     const plain = await b.ns.add(DATA, { uri: `web3://${STORE}`, transport: uid(0xe5b1) })
