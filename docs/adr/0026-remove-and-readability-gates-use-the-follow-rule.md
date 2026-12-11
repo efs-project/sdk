@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-12-10
-**Related:** ADR-0025 (refuse writes the SDK cannot read back), ADR-0023, PR #32
+**Related:** ADR-0025 (refuse writes the SDK cannot read back; this supersedes its decision 6 in part), ADR-0023, PR #32, PR #33
 
 ## Context
 
@@ -19,14 +19,17 @@ ADR-0025 made `fs.write` refuse a write whose mirrors the SDK's reads would foll
    - It refuses with `MirrorsNotFollowed` when the mirror being removed is followed and no other followed mirror would remain. The refusal comes before anything is sent.
    - Removing a mirror the SDK never follows is always allowed: it changes nothing a read can do.
    - `remove(uid, { allowUnfollowedMirrors: true })` revokes anyway, with no gate reads.
+   - The gate runs only for the mirror's own attester. Anyone else's revoke is refused by EAS itself, so the gate would only point them at an option that cannot help.
+   - Wallet and chain are checked before the gate reads, as `add` does: a read-only client gets `WalletRequired`.
+   - **Revokes in flight.** A revoke returns once sent, before it mines, and the gate reads mined state. So the namespace keeps the UIDs it has sent revokes for, reserved before the first await, and the gate counts them as gone. Removing a DATA's mirrors one after another, or with `Promise.all`, therefore refuses the last followed one. In the parallel case both may be refused, which errs on the safe side. A reservation is dropped when the gate refuses or the send fails. Revokes sent by another client or session are seen only once mined.
 3. **The gate refuses only on evidence.** A UID that isn't an active MIRROR, or sits outside the reader's window, is left to the revoke, as before.
 
 ## Consequences
 
-- Minor public surface: `MirrorRemoveOptions` and the `mirrors.remove` options argument; `ReadabilityAddresses.fileView` and `chainId`; `SubmitContext.fileViewAddress` and `chainId`.
+- Minor public surface: `MirrorRemoveOptions` and the `mirrors.remove` options argument; `SubmitContext.fileViewAddress` and `chainId`. `ReadabilityAddresses` (internal) gains `fileView` and `chainId`.
 - A hand-built `SubmitContext` for hardlink or symlink-to-DATA plans must now pass `fileViewAddress` and `chainId`. The SDK's own contexts do.
-- The gates now read decoded rows instead of UIDs. That costs the same count read plus one window, with larger rows.
-- `mirrors.remove` costs two extra reads (the attestation and one mirror window) unless `allowUnfollowedMirrors` is set.
+- The gates now read decoded rows over the whole window, where `hasActiveMirror` stopped at the first active UID. That is one count read plus one read per 50 raw slots, up to 10, with larger rows.
+- `mirrors.remove` costs at least three extra reads (the attestation, the count, one or more mirror windows) unless `allowUnfollowedMirrors` is set.
 
 ## Alternatives considered
 

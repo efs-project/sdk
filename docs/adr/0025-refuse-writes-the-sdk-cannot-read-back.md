@@ -1,6 +1,6 @@
 # ADR-0025: Refuse writes whose mirrors the SDK's reads would follow none of
 
-**Status:** Accepted
+**Status:** Accepted (decision 6 superseded in part by ADR-0026)
 **Date:** 2026-12-10
 **Related:** ADR-0023 (which mirrors the SDK skips), PR #31
 
@@ -23,7 +23,7 @@ ADR-0023 makes reads skip a `web3://` mirror that names a path, a query or anoth
 3. One explicit escape: `allowUnfollowedMirrors: true` (on `WriteOptions` and the builder input), for publishing for the router or other clients only. The receipt then carries `sdkCannotReadBack: true`. This is not a scheme denylist: no scheme is rejected; the SDK only declines, by default, to publish what it cannot read back. The refusal's message names the option and says the router or another reader may still serve the file.
 4. Whenever a write publishes any mirror the SDK will not follow, the receipt lists it in `unfollowedMirrors`, with its reason, even when another mirror keeps the file readable.
 5. The builder takes the deployment's `chainId` (`fs.write` passes it). Without it, a `:<digits>` suffix counts as another chain, as in the reader.
-6. `efs.mirrors.add` is not refused. It is meant for adding to a file that already has mirrors, and checking whether any of those are followed would cost a read of the existing mirrors; that is not done. `add` of an unfollowed mirror followed by `mirrors.remove` of the last followed one would strand a file; ADR-0026 refuses that remove. It is not silent: its receipt names such a mirror in `unfollowedMirrors`, with the reader's reason, from the same check.
+6. `efs.mirrors.add` is not refused. It is meant for adding to a file that already has mirrors, and checking whether any of those are followed would cost a read of the existing mirrors; that is not done. So `add` of an unfollowed mirror followed by `mirrors.remove` of the last followed one can still strand a file (logged in `docs/plans/follow-ups.md`). It is not silent: its receipt names such a mirror in `unfollowedMirrors`, with the reader's reason, from the same check.
 
 7. The Solidity SDK (`EFSWriter`) has no such check, and will not get one. A v1 contract cannot know what an off-chain SDK follows; its callers are told in this ADR.
 

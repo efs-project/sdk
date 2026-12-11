@@ -150,6 +150,8 @@ interface MockChainOptions {
   hardlinkSchema?: Hex
   /** Override the submitter's mirror count on the hardlink target (default 1n). */
   hardlinkMirrorCount?: bigint
+  /** The URI of the submitter's one mirror row on the hardlink target. */
+  hardlinkMirrorUri?: string
   /** The submitter's `contentHash` value on the hardlink target (default the
    * canonical hash; `null` = no binding at all). */
   hardlinkContentHash?: string | null
@@ -349,7 +351,8 @@ function makeMockChain(opts: MockChainOptions = {}) {
               {
                 uid: uid(0x3141),
                 transportDefinition: `0x${'2f'.repeat(32)}`,
-                uri: 'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d',
+                uri:
+                  opts.hardlinkMirrorUri ?? 'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d',
                 attester: ACCOUNT,
                 timestamp: 1n,
               },
@@ -734,6 +737,18 @@ describe('submitWriteTier1 — hardlink plan', () => {
     const err = await submitWriteTier1(crafted, ctx).catch((e) => e)
     expect((err as { code?: string }).code).toBe('InvalidArgument')
     expect(String((err as Error).message)).toMatch(/CONCRETE placement-PIN refUID/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('REFUSES a hardlink whose only mirror the SDK never follows (ADR-0026)', async () => {
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    const { ctx, sent } = makeMockChain({ hardlinkMirrorUri: 'myproto://elsewhere' })
+    const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/that the SDK's reads follow/)
     expect(sent).toHaveLength(0)
   })
 

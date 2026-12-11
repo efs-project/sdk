@@ -185,8 +185,11 @@ export interface MirrorsNs {
   /** Revoke a MIRROR by its attestation UID (via `efs.eas.revoke`, MIRROR schema).
    * Refuses (`MirrorsNotFollowed`, before anything is sent) when the mirror is one the
    * SDK's reads follow and its attester would have no other such mirror on the DATA:
-   * the file would stop reading back through the SDK (ADR-0025). Removing a mirror the
-   * SDK never follows is always allowed. `opts.allowUnfollowedMirrors` revokes anyway. */
+   * the file would stop reading back through the SDK (ADR-0026). Removing a mirror the
+   * SDK never follows is always allowed. `opts.allowUnfollowedMirrors` revokes anyway.
+   * Revokes this client has already sent count as done, so removing a DATA's mirrors
+   * one after another, or all at once, refuses the last followed one. Revokes sent by
+   * another client or session are seen only once mined. */
   remove(mirrorUID: Hex, opts?: MirrorRemoveOptions): Promise<Hex>
   /** The active mirrors on `dataUID`, one per row the lens attester(s) authored
    * (lens-scoped on-chain via `getDataMirrors`; revoked excluded). `lens` defaults to
@@ -227,6 +230,8 @@ async function assertRemoveKeepsReadable(
   pc: ReadPublicClient,
   dep: EfsDeployment,
   mirrorUID: Hex,
+  remover: Address | undefined,
+  pending: ReadonlySet<string>,
 ): Promise<void> {
   const att = await read<
     { schema?: Hex; refUID?: Hex; attester?: Address; revocationTime?: bigint } | undefined
@@ -245,11 +250,17 @@ async function assertRemoveKeepsReadable(
   ) {
     return
   }
+  // Only the attester can revoke; anyone else's revoke reverts in EAS, so a refusal
+  // here would only point them at an option that cannot help.
+  if (remover === undefined || remover.toLowerCase() !== att.attester.toLowerCase()) return
   const rows = await scanActiveMirrors(pc, dep, att.refUID, att.attester)
   const removed = rows.find((r) => r.uid.toLowerCase() === mirrorUID.toLowerCase())
   if (removed === undefined) return
   if (mirrorNotFollowedReason(removed.uri, dep.chainId) !== undefined) return // never followed
-  const others = rows.filter((r) => r.uid.toLowerCase() !== mirrorUID.toLowerCase())
+  // Mirrors with a revoke already sent from this client count as gone.
+  const others = rows.filter(
+    (r) => r.uid.toLowerCase() !== mirrorUID.toLowerCase() && !pending.has(r.uid.toLowerCase()),
+  )
   if (others.some((r) => mirrorNotFollowedReason(r.uri, dep.chainId) === undefined)) return
   const left = others.map((r) => ({
     uri: summarizeUri(r.uri),
@@ -258,12 +269,15 @@ async function assertRemoveKeepsReadable(
   throw new MirrorsNotFollowed(
     'efs.mirrors.remove',
     left,
-    `efs.mirrors.remove: refused before sending anything. Revoking ${mirrorUID} would leave ${att.attester} no mirror on DATA ${att.refUID} that the SDK's reads follow (${others.length === 0 ? 'it is the only active mirror' : `the ${others.length} left are not followed`}), so the file would stop reading back through the SDK. The router or another reader may still serve it. Add a mirror the SDK reads first, or pass \`allowUnfollowedMirrors: true\` to revoke anyway.`,
+    `efs.mirrors.remove: refused before sending anything. Revoking ${mirrorUID} would leave ${att.attester} no mirror on DATA ${att.refUID} that the SDK's reads follow (${others.length === 0 ? 'it is the only active mirror' : `the ${others.length} left are not followed`}${rows.length - 1 > others.length ? `, not counting ${rows.length - 1 - others.length} with a revoke already sent` : ''}), so the file would stop reading back through the SDK. The router or another reader may still serve it. Add a mirror the SDK reads first, or pass \`allowUnfollowedMirrors: true\` to revoke anyway.`,
   )
 }
 
 /** Construct the `efs.mirrors.*` namespace bound to a client's deps. */
 export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
+  /** Mirror UIDs this client has sent (or is about to send) revokes for. The gate
+   * treats them as gone: a revoke is returned when sent, not when mined (ADR-0026). */
+  const pendingRemoves = new Set<string>()
   return {
     add: async (dataUID, opts) => {
       const ctx = deps.submitContext()
@@ -296,14 +310,32 @@ export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
 
     remove: async (mirrorUID, opts) => {
       const dep = deps.getDeployment()
-      if (opts?.allowUnfollowedMirrors !== true) {
+      if (opts?.allowUnfollowedMirrors === true) return deps.revoke(dep.schemas.mirror, mirrorUID)
+      // Reserve BEFORE the first await, so a concurrent remove on this client already
+      // sees this one as gone (Promise.all over a DATA's mirrors cannot strand it).
+      const key = mirrorUID.toLowerCase()
+      pendingRemoves.add(key)
+      try {
+        // Wallet and chain first, as add does: a read-only client gets WalletRequired,
+        // not a gate read error.
+        const ctx = deps.submitContext()
+        await ctx.assertChain?.()
         await assertRemoveKeepsReadable(
           deps.guardReadClient?.(dep.chainId) ?? deps.publicClient,
           dep,
           mirrorUID,
+          ctx.attester,
+          pendingRemoves,
         )
+        // The revoke returns once SENT, before it mines, so the UID stays reserved
+        // for this client's lifetime: a later gate must not count a revoke still in
+        // flight (sequential removes). A revoke that later fails on chain only makes
+        // a later gate stricter.
+        return await deps.revoke(dep.schemas.mirror, mirrorUID)
+      } catch (err) {
+        pendingRemoves.delete(key) // refused, or never sent: not pending
+        throw err
       }
-      return deps.revoke(dep.schemas.mirror, mirrorUID)
     },
 
     list: async (dataUID, opts) => {

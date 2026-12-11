@@ -149,8 +149,8 @@ export function makePinsNs(deps: PinsNsDeps): PinsNs {
       // authorship + schema still admit a BARE self-authored DATA (raw EAS
       // verbs, or all mirrors since revoked), whose placement confirms and then
       // fails every read() with AllMirrorsFailed. The SHARED predicate requires
-      // >=1 ACTIVE mirror (raw-count-bounded newest-window scan, first-hit exit)
-      // AND a well-formed contentHash, both authored by the connected account:
+      // >=1 ACTIVE mirror the SDK's reads FOLLOW (the reader's own newest-window
+      // scan and per-mirror decision, ADR-0026) AND a well-formed contentHash, both authored by the connected account:
       // without the hash the placement reads back only with verify:false (the
       // default strict reads throw MissingContentHash).
       const gap = await readabilityGap(pc, readabilityAddresses(dep), dataUID, ctx.attester)

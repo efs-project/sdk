@@ -27,10 +27,7 @@
 
 import type { Address, Hex } from 'viem'
 import { fileViewAbi } from '../chain/abi/fileView.js'
-import {
-  getReferencingBySchemaAndAttesterAbi,
-  getReferencingBySchemaAndAttesterCountAbi,
-} from '../chain/abi/indexer.js'
+import { getReferencingBySchemaAndAttesterCountAbi } from '../chain/abi/indexer.js'
 import { mirrorNotFollowedReason } from '../mirror/fetch.js'
 import { type ReadContext, read } from './context.js'
 

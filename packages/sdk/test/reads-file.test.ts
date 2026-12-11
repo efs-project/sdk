@@ -42,6 +42,7 @@ import {
   StaleTrust,
 } from '../src/errors.js'
 import { lens } from '../src/lenses/resolve.js'
+import { AllMirrorsFailedError } from '../src/mirror/fetch.js'
 import { attestationsFor } from '../src/reads/attestations.js'
 import type { ReadContext } from '../src/reads/context.js'
 import { InvalidDirectoryQuery } from '../src/reads/directory.js'
@@ -285,8 +286,8 @@ function makeCtx(opts: {
           // window; this simple mock holds at most one active record per slot.
           const [source, schema, attester, start] = args.args as [Hex, Hex, Address, bigint]
           if (start > 0n) return []
-          // MIRROR schema → the write-side readability scan (hasActiveMirror):
-          // the named attester's mirror UIDs (same rows getDataMirrors serves).
+          // MIRROR schema → the named attester's mirror UIDs (same rows getDataMirrors
+          // serves); the write-side gate now reads getDataMirrors (hasFollowedMirror).
           if (schema === SCHEMAS.mirror) {
             return mirrors
               .filter((m) => m.attester.toLowerCase() === (attester as string).toLowerCase())
@@ -2006,7 +2007,7 @@ describe('readabilityGap agrees with the default strict reads (symlink → DATA)
   const HASH_PROP = uid(0x3001)
   const bytes = new TextEncoder().encode('hello')
   const uri = `data:text/plain;base64,${Buffer.from(bytes).toString('base64')}`
-  const world = (hash: 'none' | 'good' | 'malformed') =>
+  const world = (hash: 'none' | 'good' | 'malformed', mirrorUri = uri) =>
     makeCtx({
       edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
       keyAnchors: {
@@ -2018,7 +2019,7 @@ describe('readabilityGap agrees with the default strict reads (symlink → DATA)
       },
       nodes: { [D]: SCHEMAS.data },
       // LENS added a mirror on D (what the old gate's error told the author to do).
-      mirrors: [{ uri, attester: LENS }],
+      mirrors: [{ uri: mirrorUri, attester: LENS }],
       pinTargets: { [`${HASH_KEY}|${LENS.toLowerCase()}`]: HASH_PROP },
       attestations: {
         [HASH_PROP]: propertyData(hash === 'good' ? hashContent(bytes) : 'not-a-hash'),
@@ -2041,6 +2042,18 @@ describe('readabilityGap agrees with the default strict reads (symlink → DATA)
     const ctx = world('malformed')
     expect(await gapOf(ctx)).toBe('malformed-contentHash')
     await expect(readText(ctx, '/docs/readme.md', opts)).rejects.toBeInstanceOf(MalformedClaim)
+  })
+
+  it('only an unfollowed mirror (+ a good hash): the gate refuses (mirror) — and the read fails every mirror (ADR-0026)', async () => {
+    // A web3:// path mirror (ADR-0023) and a custom scheme: active rows the reader skips.
+    for (const unfollowed of [`web3://0x${'57'.repeat(20)}/logo.png`, 'myproto://x']) {
+      const ctx = world('good', unfollowed)
+      expect(await gapOf(ctx), unfollowed).toBe('mirror')
+      const err = await readText(ctx, '/docs/readme.md', opts).catch((e: unknown) => e)
+      expect(err, unfollowed).toBeInstanceOf(Error)
+      const all = err instanceof AllMirrorsFailedError ? err : (err as { cause?: unknown }).cause
+      expect(all, unfollowed).toBeInstanceOf(AllMirrorsFailedError)
+    }
   })
 
   it('mirror + contentHash by the author: the gate passes — and readText succeeds', async () => {
