@@ -212,6 +212,9 @@ export async function fetchRef(
       ? {
           web3Reader: (uri: string, o?: { maxBytes?: number; signal?: AbortSignal }) =>
             readWeb3Bytes(uri, ctx.publicClient as Web3ReadClient, {
+              // The deployment's chain: a web3:// mirror naming another chain is skipped,
+              // never read here (contracts#74 parity; fetchRef refused a cross-chain ref above).
+              chainId: ctx.deployment.chainId,
               ...(o?.maxBytes !== undefined ? { maxBytes: o.maxBytes } : {}),
               ...(o?.signal !== undefined ? { signal: o.signal } : {}),
             }),

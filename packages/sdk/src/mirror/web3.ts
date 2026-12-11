@@ -10,10 +10,11 @@
  * ## How it matches the router (EFSRouter.sol)
  *
  *   1. **Parse the target** — `_parseContractFromWeb3URI` (EFSRouter.sol:527) reads a
- *      `web3://0x<40-hex>` (or `0X`) URI to an address. The chainId is NOT encoded
- *      in the URI — the router reads on its own chain — so the SDK uses the read
- *      `publicClient`'s chain. We parse the same shape: `web3://` prefix, optional
- *      `0x`/`0X`, then exactly 40 hex chars → the chunk-manager address.
+ *      `web3://0x<40-hex>` (or `0X`) URI to an address. We parse the same shape:
+ *      `web3://` prefix, optional `0x`/`0X`, then exactly 40 hex chars → the
+ *      chunk-manager address. A mirror naming a path, a query or another chain
+ *      (`_web3UriServesLocally`, contracts#74) is never read: {@link classifyWeb3Uri},
+ *      ADR-0023.
  *   2. **Probe for chunking** — the router `staticcall`s `chunkCount()`
  *      (EFSRouter.sol:345). The `EFSBytesStore` manager implements
  *      `IChunkedSSTORE2`, so this succeeds and yields the chunk count. (The router
@@ -60,10 +61,100 @@ export interface Web3ReadClient {
 /** Thrown when a `web3://` URI cannot be parsed or read back. The fetch engine
  * records it as a failed attempt so a later mirror can still win. */
 export class Web3ReadError extends Error {
-  override readonly name = 'Web3ReadError'
+  override readonly name: string = 'Web3ReadError'
   constructor(detail: string) {
     super(`web3:// read failed: ${detail}`)
   }
+}
+
+/**
+ * A `web3://` mirror this SDK does not read on its own chain: one naming a path or query
+ * on its target (`web3://<site>/logo.png`), or another chain (`web3://<addr>:<id>`).
+ * Reading the address's code for those would return the target's bytecode, or a
+ * same-address contract on the wrong chain. The fetch engine records it as a SKIPPED
+ * attempt (`skipped: true`, with this reason), never as a content-hash mismatch, and
+ * moves on to the next mirror.
+ */
+export class Web3MirrorSkippedError extends Web3ReadError {
+  override readonly name = 'Web3MirrorSkippedError'
+  readonly skip: Web3NotLocal
+  constructor(skip: Web3NotLocal, detail: string) {
+    super(detail)
+    this.message = `web3:// mirror skipped: ${detail}`
+    this.skip = skip
+  }
+}
+
+/** Why a `web3://` mirror is not read on this chain ({@link classifyWeb3Uri}). */
+export type Web3NotLocal = 'path-or-query' | 'other-chain'
+
+/** How a `web3://` mirror relates to the chain the SDK reads ({@link classifyWeb3Uri}). */
+export type Web3UriTarget = {
+  /** The target address ({@link parseWeb3Uri}). */
+  address: Address
+  /** True when the SDK reads this store itself: this chain, and no path or query. */
+  local: boolean
+  /** True when the target is on this chain: no `:chainId`, or this chain's id. */
+  sameChain: boolean
+  /** Why it is not {@link Web3UriTarget.local}; absent when it is. */
+  notLocal?: Web3NotLocal
+}
+
+const UINT64_MAX = 2n ** 64n - 1n
+
+/**
+ * Classify a `web3://` mirror against the chain the SDK reads, with the rule of
+ * `EFSRouter._web3UriServesLocally` (contracts main 2dcf2ee, contracts#74), on the URI's
+ * UTF-8 bytes:
+ *
+ *   - An optional `:chainId` right after the address: its digits stop at the first
+ *     non-digit. `:` with no digit is malformed and stays local; a value above uint64 is
+ *     another chain; this chain's own id is the same as no suffix.
+ *   - Then a path or query: `/` or `?` followed by at least one more byte. A lone trailing
+ *     `/` or `?`, or any other trailing bytes, stays local (ADR-0058 decision 5).
+ *
+ * `chainId` is the chain the read runs on. When it is `undefined`, any `:<digits>` suffix
+ * counts as another chain: without a chain to compare, reading the address here could
+ * read the wrong chain's contract.
+ *
+ * One deliberate difference from the router: the router refuses a URI shorter than 49
+ * bytes as malformed, so a bare `web3://<40 hex>` without `0x` is a skipped mirror there.
+ * {@link parseWeb3Uri} has always read that form, and still does.
+ *
+ * @throws {Web3ReadError} when the address itself is malformed ({@link parseWeb3Uri}).
+ */
+export function classifyWeb3Uri(uri: string, chainId: number | undefined): Web3UriTarget {
+  const address = parseWeb3Uri(uri)
+  const local = { address, local: true, sameChain: true } as const
+  const otherChain = {
+    address,
+    local: false,
+    sameChain: false,
+    notLocal: 'other-chain',
+  } as const
+  // The scheme, the optional 0x/0X and the 40 hex digits are ASCII (parseWeb3Uri checked
+  // them), so the address ends at the same index in bytes as in UTF-16 code units.
+  const u = new TextEncoder().encode(uri)
+  let i = 'web3://'.length
+  if (u[i] === 0x30 && (u[i + 1] === 0x78 || u[i + 1] === 0x58)) i += 2
+  i += 40
+  if (i < u.length && u[i] === 0x3a /* : */) {
+    let id = 0n
+    let anyDigit = false
+    for (i += 1; i < u.length; i++) {
+      const c = u[i] as number
+      if (c < 0x30 || c > 0x39) break
+      id = id * 10n + BigInt(c - 0x30)
+      anyDigit = true
+      if (id > UINT64_MAX) return otherChain
+    }
+    if (!anyDigit) return local
+    if (chainId === undefined || id !== BigInt(chainId)) return otherChain
+  }
+  if (i + 1 < u.length && (u[i] === 0x2f /* / */ || u[i] === 0x3f) /* ? */) {
+    return { address, local: false, sameChain: true, notLocal: 'path-or-query' }
+  }
+  return local
 }
 
 /** Hard cap on chunks scanned per file — defends against a hostile/looping manager
@@ -112,6 +203,12 @@ export function parseWeb3Uri(uri: string): Address {
  * `chunkCount()`, then for each chunk `chunkAddress(i)` + `getCode(addr)`, strips the
  * leading SSTORE2 `0x00` STOP byte, and concatenates. Matches the router's read.
  *
+ * `opts.chainId` is the chain the read runs on (the fetch path passes the deployment's).
+ * A mirror naming a path or query, or a chain other than `chainId`, is never read: it
+ * throws {@link Web3MirrorSkippedError} ({@link classifyWeb3Uri}). Without `chainId`, any
+ * `:<digits>` chain suffix is skipped, since nothing says it is this chain.
+ *
+ * @throws {Web3MirrorSkippedError} for a path/query or other-chain mirror (see above).
  * @throws {Web3ReadError} on a malformed URI, an unreadable chunk count/address, or a
  *   chunk contract with no code (the router returns HTTP 500 in those cases).
  * @throws {RangeError} on a non-finite/non-positive `maxBytes` — this is a PUBLIC
@@ -125,19 +222,38 @@ export function parseWeb3Uri(uri: string): Address {
 export async function readWeb3Bytes(
   uri: string,
   client: Web3ReadClient,
-  opts?: { maxBytes?: number; signal?: AbortSignal } | number,
+  opts?: { maxBytes?: number; signal?: AbortSignal; chainId?: number } | number,
 ): Promise<Uint8Array> {
   // Back-compat shim for the prior positional `maxBytes` (pre-1.0 courtesy —
   // the object form is canonical).
   const o = typeof opts === 'number' ? { maxBytes: opts } : (opts ?? {})
   const { maxBytes, signal } = o
+  const chainId = typeof opts === 'object' ? opts.chainId : undefined
   if (maxBytes !== undefined && (!Number.isFinite(maxBytes) || maxBytes <= 0)) {
     throw new RangeError(
       `readWeb3Bytes: \`maxBytes\` must be a finite positive number (got ${maxBytes}). Omit it for an uncapped read (the fetch engine always passes its cap).`,
     )
   }
   signal?.throwIfAborted()
-  const manager = parseWeb3Uri(uri)
+  // Never read the address's code for a mirror the router would not serve from it either
+  // (contracts#74): a path or query names a resource the target serves through its own
+  // ERC-5219 request(), and another chain's address is not this chain's contract.
+  const target = classifyWeb3Uri(uri, chainId)
+  if (target.notLocal === 'path-or-query') {
+    throw new Web3MirrorSkippedError(
+      'path-or-query',
+      `${summarizeUri(uri).slice(0, 64)} names a path or query on its target; this SDK reads only the store itself`,
+    )
+  }
+  if (target.notLocal === 'other-chain') {
+    throw new Web3MirrorSkippedError(
+      'other-chain',
+      chainId === undefined
+        ? `${summarizeUri(uri).slice(0, 64)} names a chain, and this read was given no chainId to compare it with`
+        : `${summarizeUri(uri).slice(0, 64)} names another chain than ${chainId}`,
+    )
+  }
+  const manager = target.address
 
   // chunkCount() — the router probes this to detect EIP-7617 chunking (it
   // staticcalls and treats a >=32-byte return as a uint256 count). The SDK always

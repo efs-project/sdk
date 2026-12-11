@@ -13,10 +13,12 @@
 import { type Address, ContractFunctionZeroDataError, type Hex, bytesToHex, getAddress } from 'viem'
 import { describe, expect, it } from 'vitest'
 import { hashContent } from '../src/content/hash.js'
-import { fetchVerified } from '../src/mirror/fetch.js'
+import { AllMirrorsFailedError, fetchVerified } from '../src/mirror/fetch.js'
 import {
+  Web3MirrorSkippedError,
   type Web3ReadClient,
   Web3ReadError,
+  classifyWeb3Uri,
   parseWeb3Uri,
   readWeb3Bytes,
 } from '../src/mirror/web3.js'
@@ -338,5 +340,212 @@ describe('second cancellation point inside the chunk iteration (review r37405849
     }).catch((e) => e)
     expect((err as Error).name).toBe('AbortError')
     expect(codeReads).toBe(0) // getCode never started after the abort
+  })
+})
+
+/**
+ * Router parity for which `web3://` mirrors are read on this chain (contracts#74, merged at
+ * contracts main 2dcf2ee: `EFSRouter._web3UriServesLocally`). Each block names the
+ * `EFSRouter.test.ts` case it mirrors. The router keeps a path/query or other-chain mirror
+ * as a redirect fallback; the SDK's v1 choice is to skip it (never read the address's code)
+ * and report the skip, so an older same-chain store or a later transport serves instead.
+ */
+describe('classifyWeb3Uri (EFSRouter._web3UriServesLocally parity, contracts#74)', () => {
+  const CHAIN = 31337 // hardhat, the router suite's chain
+  const SITE = '0x00000000000000000000000000000000000000Ea'
+  const kind = (uri: string, chainId: number | undefined = CHAIN) => {
+    const t = classifyWeb3Uri(uri, chainId)
+    return t.local ? 'local' : (t.notLocal as string)
+  }
+
+  // EFSRouter.test.ts: "Should redirect a same-chain web3:// mirror that names a path, not
+  // serve the target's bytecode"
+  it('a path or query on a same-chain target is not read; the store itself, with one trailing slash, is', () => {
+    for (const uri of [
+      `web3://${SITE}/logo.png`,
+      `web3://${SITE}:${CHAIN}/logo.png`,
+      `web3://${SITE}?x=1`,
+    ]) {
+      expect(kind(uri), uri).toBe('path-or-query')
+      expect(classifyWeb3Uri(uri, CHAIN).sameChain, uri).toBe(true)
+    }
+    for (const uri of [`web3://${SITE}`, `web3://${SITE}/`, `web3://${SITE}:${CHAIN}/`]) {
+      expect(kind(uri), uri).toBe('local')
+    }
+  })
+
+  // "Should serve a web3:// mirror on-chain when its :chainId suffix matches block.chainid"
+  it("this chain's own id is the same as no suffix", () => {
+    expect(kind(`web3://${SITE}:${CHAIN}`)).toBe('local')
+    expect(kind(`web3://${SITE}:0${CHAIN}`)).toBe('local') // leading zero: the same number
+  })
+
+  // "Should redirect a cross-chain web3:// mirror (:chainId != block.chainid)" and
+  // "Should redirect (not revert) on an absurdly long :chainId suffix — overflow guard"
+  it('another chain, or an id above uint64, is another chain', () => {
+    expect(kind(`web3://${SITE}:1`)).toBe('other-chain')
+    expect(kind(`web3://${SITE}:${'9'.repeat(100)}`)).toBe('other-chain')
+    expect(kind(`web3://${SITE}:18446744073709551616`)).toBe('other-chain') // 2^64
+    expect(classifyWeb3Uri(`web3://${SITE}:1`, CHAIN).sameChain).toBe(false)
+  })
+
+  // "Should skip a dead same-chain target that names a path, and serve a lower mirror": the
+  // cross-chain path mirror there is another chain first (the router redirects it whole).
+  it('a path on another chain is another chain', () => {
+    expect(kind(`web3://${SITE}:1/logo.png`)).toBe('other-chain')
+  })
+
+  // "Should read the store itself when other bytes trail its address (ADR-0058 decision 5)"
+  it('other trailing bytes, a lone ? and a colon with no digits stay local; two slashes are a path', () => {
+    for (const uri of [
+      `web3://${SITE}ab`,
+      `web3://${SITE}:abc`,
+      `web3://${SITE}#f`,
+      `web3://${SITE}?`,
+      `web3://${SITE}:${CHAIN}?`,
+      `web3://${SITE}:`,
+      `web3://${SITE}:/logo.png`, // ":" with no digit is malformed: local, path or not
+    ]) {
+      expect(kind(uri), uri).toBe('local')
+    }
+    expect(kind(`web3://${SITE}//`)).toBe('path-or-query')
+  })
+
+  // "Should redirect a path without 0x, and skip a bare address without 0x as malformed"
+  it('a path without 0x is a path; a bare address without 0x is still read (a deliberate difference)', () => {
+    const hex = SITE.slice(2)
+    expect(kind(`web3://${hex}/a`)).toBe('path-or-query')
+    // The router refuses any URI under 49 bytes as malformed; parseWeb3Uri has always
+    // read this form, so the SDK keeps reading it.
+    expect(kind(`web3://${hex}`)).toBe('local')
+    expect(kind(`web3://${hex}/`)).toBe('local')
+  })
+
+  it('counts the path rule in UTF-8 bytes, as the router does', () => {
+    // "/" followed by one 2-byte character: a path in bytes and in UTF-16 alike.
+    expect(kind(`web3://${SITE}/é`)).toBe('path-or-query')
+    expect(kind(`web3://${SITE}?é`)).toBe('path-or-query')
+  })
+
+  it('with no chain to compare, any chain suffix is another chain', () => {
+    // (Called directly: `kind`'s default parameter would turn `undefined` into CHAIN.)
+    expect(classifyWeb3Uri(`web3://${SITE}:${CHAIN}`, undefined).notLocal).toBe('other-chain')
+    expect(classifyWeb3Uri(`web3://${SITE}`, undefined).local).toBe(true)
+    expect(classifyWeb3Uri(`web3://${SITE}/logo.png`, undefined).notLocal).toBe('path-or-query')
+  })
+
+  it('a malformed address still throws Web3ReadError, as parseWeb3Uri does', () => {
+    expect(() => classifyWeb3Uri('web3://0x1234/logo.png', CHAIN)).toThrow(Web3ReadError)
+  })
+})
+
+describe('readWeb3Bytes never reads a mirror the router would not serve from its code', () => {
+  const CHAIN = 31337
+  /** A client that counts every RPC, so a skipped mirror can be shown to cost none. */
+  function counting(content: Uint8Array) {
+    const calls: string[] = []
+    const inner = makeClient([{ addr: CHUNK_0, content }])
+    const client: Web3ReadClient = {
+      readContract(args) {
+        calls.push(args.functionName)
+        return inner.readContract(args)
+      },
+      getCode(args) {
+        calls.push('getCode')
+        return inner.getCode(args)
+      },
+    }
+    return { client, calls }
+  }
+
+  it('a path, a query or another chain throws Web3MirrorSkippedError before any RPC', async () => {
+    const { client, calls } = counting(enc('store bytes'))
+    for (const [uri, skip] of [
+      [`web3://${MANAGER}/logo.png`, 'path-or-query'],
+      [`web3://${MANAGER}?x=1`, 'path-or-query'],
+      [`web3://${MANAGER}:1`, 'other-chain'],
+    ] as const) {
+      const err = await readWeb3Bytes(uri, client, { chainId: CHAIN }).catch((e) => e)
+      expect(err, uri).toBeInstanceOf(Web3MirrorSkippedError)
+      expect(err, uri).toBeInstanceOf(Web3ReadError) // existing Web3ReadError handlers still match
+      expect((err as Web3MirrorSkippedError).skip, uri).toBe(skip)
+      expect((err as Error).message, uri).toMatch(/^web3:\/\/ mirror skipped: /)
+    }
+    expect(calls).toEqual([])
+  })
+
+  it("the bare address and this chain's own id are still read", async () => {
+    const content = enc('store bytes')
+    for (const uri of [`web3://${MANAGER}`, `web3://${MANAGER}:${CHAIN}`, `web3://${MANAGER}/`]) {
+      const { client } = counting(content)
+      expect(await readWeb3Bytes(uri, client, { chainId: CHAIN }), uri).toEqual(content)
+    }
+  })
+
+  it('without a chainId, a chain suffix is skipped rather than read on an unknown chain', async () => {
+    const { client, calls } = counting(enc('store bytes'))
+    const err = await readWeb3Bytes(`web3://${MANAGER}:${CHAIN}`, client).catch((e) => e)
+    expect(err).toBeInstanceOf(Web3MirrorSkippedError)
+    expect((err as Error).message).toMatch(/no chainId/)
+    expect(calls).toEqual([])
+  })
+})
+
+describe('fetchVerified reports a skipped web3:// mirror as skipped (contracts#74 parity)', () => {
+  const CHAIN = 31337
+  const content = enc('local store bytes')
+  const hash = hashContent(content)
+  const reader = (client: Web3ReadClient) => (uri: string, o?: { maxBytes?: number }) =>
+    readWeb3Bytes(uri, client, { chainId: CHAIN, ...(o?.maxBytes ? { maxBytes: o.maxBytes } : {}) })
+
+  // EFSRouter.test.ts: "Should serve an older same-chain store before a newer cross-chain
+  // web3:// mirror". The SDK gets mirrors oldest-first, so the cross-chain one is put first
+  // here: the skip, not the order, is what lets the same-chain store serve.
+  it('a cross-chain or path mirror is skipped and a same-chain store serves', async () => {
+    for (const notLocal of [`web3://${MANAGER}:1`, `web3://${MANAGER}/logo.png`]) {
+      const client = makeClient([{ addr: CHUNK_0, content }])
+      const res = await fetchVerified([notLocal, `web3://${MANAGER}`], hash, {
+        web3Reader: reader(client),
+      })
+      expect(res.mirrorUsed, notLocal).toBe(`web3://${MANAGER}`)
+      expect(res.verification, notLocal).toBe('matches-author')
+      expect(res.attempts, notLocal).toHaveLength(1)
+      expect(res.attempts[0]?.skipped, notLocal).toBe(true)
+      expect(res.attempts[0]?.scheme, notLocal).toBe('web3')
+      expect(res.attempts[0]?.reason, notLocal).toMatch(/^web3:\/\/ mirror skipped: /)
+      expect(res.attempts[0]?.reason, notLocal).not.toMatch(/mismatch/)
+    }
+  })
+
+  it('when only skipped mirrors remain, the read fails with every skip in the log, never a mismatch', async () => {
+    const client = makeClient([{ addr: CHUNK_0, content }])
+    const err = await fetchVerified([`web3://${MANAGER}:1`, `web3://${MANAGER}?x=1`], hash, {
+      web3Reader: reader(client),
+    }).catch((e) => e)
+    expect(err).toBeInstanceOf(AllMirrorsFailedError)
+    const attempts = (err as AllMirrorsFailedError).attempts
+    expect(attempts.map((a) => a.skipped)).toEqual([true, true])
+    expect(attempts.every((a) => !/mismatch/.test(a.reason))).toBe(true)
+  })
+
+  it('a later transport serves after a skipped web3:// mirror', async () => {
+    const client = makeClient([{ addr: CHUNK_0, content: enc('target bytecode, not the file') }])
+    const fetchImpl: typeof fetch = async () =>
+      new Response(content, { status: 200, headers: { 'content-length': String(content.length) } })
+    const res = await fetchVerified([`web3://${MANAGER}/logo.png`, 'https://ok.example/f'], hash, {
+      web3Reader: reader(client),
+      fetchImpl,
+    })
+    expect(res.mirrorUsed).toBe('https://ok.example/f')
+    expect(res.attempts[0]?.skipped).toBe(true)
+  })
+
+  it('an ordinary failed web3:// read is not marked skipped', async () => {
+    const res = await fetchVerified(
+      [`web3://${MANAGER}`, `data:text/plain;base64,${Buffer.from(content).toString('base64')}`],
+      hash,
+      { web3Reader: reader(makeClient([])) }, // zero chunks: a real failure
+    )
+    expect(res.attempts[0]?.skipped).toBeUndefined()
   })
 })

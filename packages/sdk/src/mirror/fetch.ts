@@ -35,6 +35,7 @@ import {
   uriScheme,
   validateSwarmGateways,
 } from './transport.js'
+import { Web3MirrorSkippedError } from './web3.js'
 
 /** True when a response URL is present and on another origin than the request
  * (an unparseable one counts as crossed). Absent or empty means unknown (test
@@ -105,6 +106,10 @@ export type AttemptError = {
   url?: string
   scheme: TransportName
   reason: string
+  /** Set when the mirror was deliberately not read rather than tried and failed: a
+   * `web3://` mirror naming a path, a query or another chain ({@link Web3MirrorSkippedError}).
+   * The reason says why. Never set for a content-hash mismatch. */
+  skipped?: true
 }
 
 /** The result of a successful {@link fetchVerified}. */
@@ -531,7 +536,12 @@ export async function fetchVerified(
         if (settled) return settled
         continue
       } catch (err) {
-        attempts.push({ uri: safeUri, scheme: resolved.scheme, reason: errMsg(err) })
+        attempts.push({
+          uri: safeUri,
+          scheme: resolved.scheme,
+          reason: errMsg(err),
+          ...(err instanceof Web3MirrorSkippedError ? { skipped: true as const } : {}),
+        })
         continue
       } finally {
         clearTimeout(timer)

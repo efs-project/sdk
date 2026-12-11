@@ -1017,6 +1017,45 @@ describe('read + read(ref)', () => {
     expect(file.mirrorUsed).toBe(dataUri)
   })
 
+  it("a web3:// mirror is classified against the deployment's chain (contracts#74 parity)", async () => {
+    // fetchRef hands its web3:// reader the deployment's chain (31337 here). A mirror naming
+    // another chain is skipped with no RPC; one naming this chain is read (its chunkCount
+    // call reaches the mock, which refuses it, so the data: mirror still serves).
+    const STORE = '0x00000000000000000000000000000000000057a1'
+    for (const [web3, readsStore] of [
+      [`web3://${STORE}:1`, false],
+      [`web3://${STORE}:31337`, true],
+    ] as const) {
+      const calls: { fn: string; args: readonly unknown[] }[] = []
+      const hashAnchor = uid(0x4a54)
+      const hashProp = uid(0x4a51)
+      const ctx = makeCtx({
+        edges: README_EDGES,
+        files: [fileItem({})],
+        placementPins: README_PLACEMENT,
+        keyAnchors: { [`${DATA_UID}|contentHash`]: hashAnchor },
+        pinTargets: { [`${hashAnchor}|${LENS.toLowerCase()}`]: hashProp },
+        attestations: { [hashProp]: propertyData(GOOD_HASH) },
+        mirrors: [
+          { uri: web3, attester: LENS },
+          { uri: dataUri, attester: LENS },
+        ],
+        calls,
+      })
+      // The web3:// reader is wired only when the client can read bytecode.
+      ;(ctx.publicClient as { getCode?: unknown }).getCode = async () => {
+        calls.push({ fn: 'getCode', args: [] })
+        return undefined
+      }
+      const file = await read(ctx, '/docs/readme.md', { lens: LENS })
+      expect(file.mirrorUsed, web3).toBe(dataUri)
+      expect(
+        calls.some((c) => c.fn === 'chunkCount' || c.fn === 'getCode'),
+        web3,
+      ).toBe(readsStore)
+    }
+  })
+
   it('reports no-claim when verify:false (no contentHash lookup)', async () => {
     const file = await read(ctxWithMirror(GOOD_HASH), '/docs/readme.md', {
       lens: LENS,

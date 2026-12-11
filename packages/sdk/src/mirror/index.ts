@@ -38,8 +38,12 @@ export {
 export {
   readWeb3Bytes,
   parseWeb3Uri,
+  classifyWeb3Uri,
   Web3ReadError,
+  Web3MirrorSkippedError,
   type Web3ReadClient,
+  type Web3UriTarget,
+  type Web3NotLocal,
 } from './web3.js'
 
 export {
