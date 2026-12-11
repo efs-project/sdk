@@ -540,7 +540,12 @@ export async function fetchVerified(
           uri: safeUri,
           scheme: resolved.scheme,
           reason: errMsg(err),
-          ...(err instanceof Web3MirrorSkippedError ? { skipped: true as const } : {}),
+          // By name too: a custom web3Reader built on another copy of the SDK throws an
+          // error that is not an instance of this copy's class.
+          ...(err instanceof Web3MirrorSkippedError ||
+          (err as { name?: unknown } | null)?.name === 'Web3MirrorSkippedError'
+            ? { skipped: true as const }
+            : {}),
         })
         continue
       } finally {

@@ -117,13 +117,24 @@ const UINT64_MAX = 2n ** 64n - 1n
  * counts as another chain: without a chain to compare, reading the address here could
  * read the wrong chain's contract.
  *
- * One deliberate difference from the router: the router refuses a URI shorter than 49
- * bytes as malformed, so a bare `web3://<40 hex>` without `0x` is a skipped mirror there.
- * {@link parseWeb3Uri} has always read that form, and still does.
+ * This is the router's rule for the part after the address. The SDK reads two kinds of
+ * URI the router never reads from code, both on purpose ({@link parseWeb3Uri} always has):
+ *
+ *   - Under 49 bytes: the bare address without `0x`, alone or with one trailing byte
+ *     (`/`, `?`, `:` or any other). The router treats these as malformed.
+ *   - An uppercase or mixed-case scheme (`WEB3://`). The router matches `web3://` exactly,
+ *     so such a mirror is only ever its redirect fallback there. URI schemes are
+ *     case-insensitive (RFC 3986), and the content-hash check gates the bytes either way.
  *
  * @throws {Web3ReadError} when the address itself is malformed ({@link parseWeb3Uri}).
+ * @throws {RangeError} when `chainId` is not a non-negative safe integer.
  */
 export function classifyWeb3Uri(uri: string, chainId: number | undefined): Web3UriTarget {
+  if (chainId !== undefined && !(Number.isSafeInteger(chainId) && chainId >= 0)) {
+    throw new RangeError(
+      `classifyWeb3Uri: \`chainId\` must be a non-negative safe integer (got ${chainId}).`,
+    )
+  }
   const address = parseWeb3Uri(uri)
   const local = { address, local: true, sameChain: true } as const
   const otherChain = {
@@ -163,12 +174,11 @@ export function classifyWeb3Uri(uri: string, chainId: number | undefined): Web3U
 const MAX_CHUNKS = 4096
 
 /**
- * Parse a `web3://0x<40-hex>` URI to the chunk-manager address. Mirrors
- * `EFSRouter._parseContractFromWeb3URI` (EFSRouter.sol:527): `web3://` prefix, an
- * optional `0x`/`0X`, then exactly 40 hex chars. The chainId is NOT part of the URI.
- * Trailing segments (e.g. a `/path` or `?chunk=` the router would parse) are ignored
- * — the SDK forms bare `web3://<addr>` URIs, but we tolerate a suffix by reading the
- * 40 hex chars right after the prefix, exactly as the router does.
+ * Parse a `web3://0x<40-hex>` URI to its target address, like
+ * `EFSRouter._parseContractFromWeb3URI`: `web3://` prefix, an optional `0x`/`0X`, then
+ * exactly 40 hex chars. Anything after the address is not looked at here. Whether the
+ * address is read at all (a `:chainId` or a path/query after it) is {@link classifyWeb3Uri}'s
+ * call; this parser only finds the address.
  *
  * @throws {Web3ReadError} on a malformed URI (wrong prefix, too short, non-hex).
  */
@@ -228,7 +238,7 @@ export async function readWeb3Bytes(
   // the object form is canonical).
   const o = typeof opts === 'number' ? { maxBytes: opts } : (opts ?? {})
   const { maxBytes, signal } = o
-  const chainId = typeof opts === 'object' ? opts.chainId : undefined
+  const chainId = typeof opts === 'object' && opts !== null ? opts.chainId : undefined
   if (maxBytes !== undefined && (!Number.isFinite(maxBytes) || maxBytes <= 0)) {
     throw new RangeError(
       `readWeb3Bytes: \`maxBytes\` must be a finite positive number (got ${maxBytes}). Omit it for an uncapped read (the fetch engine always passes its cap).`,

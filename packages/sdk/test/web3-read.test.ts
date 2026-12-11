@@ -421,8 +421,7 @@ describe('classifyWeb3Uri (EFSRouter._web3UriServesLocally parity, contracts#74)
     expect(kind(`web3://${hex}/`)).toBe('local')
   })
 
-  it('counts the path rule in UTF-8 bytes, as the router does', () => {
-    // "/" followed by one 2-byte character: a path in bytes and in UTF-16 alike.
+  it('a path or query of one non-ASCII character is still a path or query', () => {
     expect(kind(`web3://${SITE}/é`)).toBe('path-or-query')
     expect(kind(`web3://${SITE}?é`)).toBe('path-or-query')
   })
@@ -432,6 +431,17 @@ describe('classifyWeb3Uri (EFSRouter._web3UriServesLocally parity, contracts#74)
     expect(classifyWeb3Uri(`web3://${SITE}:${CHAIN}`, undefined).notLocal).toBe('other-chain')
     expect(classifyWeb3Uri(`web3://${SITE}`, undefined).local).toBe(true)
     expect(classifyWeb3Uri(`web3://${SITE}/logo.png`, undefined).notLocal).toBe('path-or-query')
+  })
+
+  it('an uppercase scheme is read: a deliberate difference (the router matches web3:// exactly)', () => {
+    expect(kind(`WEB3://${SITE}`)).toBe('local')
+    expect(kind(`Web3://${SITE}/logo.png`)).toBe('path-or-query')
+  })
+
+  it('refuses a chainId that is not a non-negative safe integer', () => {
+    for (const bad of [1.5, Number.NaN, -1, 2 ** 53]) {
+      expect(() => classifyWeb3Uri(`web3://${SITE}:1`, bad), String(bad)).toThrow(RangeError)
+    }
   })
 
   it('a malformed address still throws Web3ReadError, as parseWeb3Uri does', () => {
@@ -480,6 +490,12 @@ describe('readWeb3Bytes never reads a mirror the router would not serve from its
       const { client } = counting(content)
       expect(await readWeb3Bytes(uri, client, { chainId: CHAIN }), uri).toEqual(content)
     }
+  })
+
+  it('null opts are still accepted', async () => {
+    const content = enc('store bytes')
+    const { client } = counting(content)
+    expect(await readWeb3Bytes(`web3://${MANAGER}`, client, null as never)).toEqual(content)
   })
 
   it('without a chainId, a chain suffix is skipped rather than read on an unknown chain', async () => {
@@ -563,6 +579,22 @@ describe('fetchVerified reports a skipped web3:// mirror as skipped (contracts#7
     expect(res.mirrorUsed).toBe('https://ok.example/f')
     expect(res.attempts[0]?.reason).toMatch(/has no code/)
     expect(res.attempts[0]?.skipped).toBeUndefined()
+  })
+
+  it('a skip from another copy of the SDK (same error name) is still marked skipped', async () => {
+    const foreign = Object.assign(new Error('web3:// mirror skipped: elsewhere'), {
+      name: 'Web3MirrorSkippedError',
+    })
+    const res = await fetchVerified(
+      [`web3://${MANAGER}/x`, `data:text/plain;base64,${Buffer.from(content).toString('base64')}`],
+      hash,
+      {
+        web3Reader: async () => {
+          throw foreign
+        },
+      },
+    )
+    expect(res.attempts[0]?.skipped).toBe(true)
   })
 
   it('an ordinary failed web3:// read is not marked skipped', async () => {

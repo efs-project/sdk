@@ -12,3 +12,5 @@ A mirror naming a path or query (`web3://<site>/logo.png`), or another chain (`w
 - New exports: `classifyWeb3Uri`, `Web3MirrorSkippedError`, and the types `Web3UriTarget`, `Web3NotLocal` and `SkippedMirror`.
 
 SDK limit: the router redirects to such a mirror when nothing else is left. The SDK cannot follow one, so it moves on to the next mirror. The content-hash check still gates the bytes.
+
+Type change: `Web3ReadError.name` is now `string`, not the literal `'Web3ReadError'`, so the new subclass can name itself. `instanceof Web3ReadError` still matches both.
