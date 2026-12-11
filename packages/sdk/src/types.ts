@@ -841,6 +841,14 @@ export type TrustDescriptor =
       basis?: ReadBasis
     }
 
+/** A mirror a read did not follow ({@link EfsFile.skippedMirrors}). */
+export type SkippedMirror = {
+  /** The mirror URI, in the short, safe form the attempt log uses. */
+  uri: string
+  /** Why it was not followed. */
+  reason: string
+}
+
 /**
  * Fetched bytes + trust-relative verification — the `efs.fs.read` result
  * (sdk-read-surface). `.text()`/`.json()` are **pure** (no I/O — they decode the
@@ -864,6 +872,14 @@ export type EfsFile = {
    * `ipfs://…` gateway. Provenance for consumers that branch on the byte
    * source; absent only when the fetch path didn't report one. */
   mirrorUsed?: string
+  /** Mirrors the read did NOT follow, each with its reason. Present only when there was
+   * one. Today these are `web3://` mirrors that name a path, a query or another chain
+   * (ADR-0023). The router does not read such a mirror's code either, and the SDK skips it
+   * too. Where they differ: when nothing else is left, the router redirects to such a
+   * mirror and ranks it above `ar://`/`ipfs://`/`https://`. **That is an SDK limit:** it
+   * cannot follow one, so it moves on to the next mirror. The bytes are still gated by the
+   * content-hash check, so only where they came from can differ, never what they are. */
+  skippedMirrors?: readonly SkippedMirror[]
   /** Pure UTF-8 decode of `bytes` (no I/O). */
   text(): string
   /** Pure JSON parse of the UTF-8-decoded `bytes` (no I/O). */

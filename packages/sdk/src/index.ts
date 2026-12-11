@@ -240,7 +240,10 @@ export type EfsFsRead = {
    * + trust-relative `verification` + `hashAuthor`. Throws `FileNotFoundError` when a
    * PATH resolves to nothing — including a REVOKED placement (lens-scoped views are
    * active-only, so revocation reads as absence). Generic
-   * over `expand`: `expand:['attestations']` makes `.attestations` non-optional. */
+   * over `expand`: `expand:['attestations']` makes `.attestations` non-optional.
+   * SDK limit: a `web3://` mirror naming a path, a query or another chain is not followed
+   * (the router redirects to one); it is listed in `skippedMirrors` with its reason, and the
+   * read moves on to the next mirror (ADR-0023). */
   read<const E extends readonly ExpandToken[] = []>(
     pathOrRef: string | DataRef,
     opts?: ReadOpts<E> & FetchOptions,
@@ -1482,6 +1485,7 @@ export type {
   EfsList,
   ReadResult,
   EfsFile,
+  SkippedMirror,
   FileInfo,
   Attestation,
   SchemaRecord,
