@@ -32,7 +32,7 @@
 import type { Address, Hex } from 'viem'
 import type { EfsDeployment } from '../chain/deployments.js'
 import { easAbi } from '../eas/abi.js'
-import { EfsError, MirrorsNotFollowed } from '../errors.js'
+import { EfsError, MirrorsNotFollowed, isDefiniteSendRefusal } from '../errors.js'
 import { graphLensAttesters } from '../lenses/input.js'
 import type { Lens } from '../lenses/resolve.js'
 import { mirrorNotFollowedReason } from '../mirror/fetch.js'
@@ -187,7 +187,8 @@ export interface MirrorsNs {
    * SDK's reads follow and its attester would have no other such mirror on the DATA:
    * the file would stop reading back through the SDK (ADR-0026). Removing a mirror the
    * SDK never follows is always allowed. `opts.allowUnfollowedMirrors` revokes anyway.
-   * Revokes this client has already sent count as done, so removing a DATA's mirrors
+   * Revokes this client has already sent (with or without the option, or with an
+   * unknown outcome) count as done, so removing a DATA's mirrors
    * one after another, or all at once, refuses the last followed one. Revokes sent by
    * another client or session are seen only once mined. */
   remove(mirrorUID: Hex, opts?: MirrorRemoveOptions): Promise<Hex>
@@ -310,30 +311,43 @@ export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
 
     remove: async (mirrorUID, opts) => {
       const dep = deps.getDeployment()
-      if (opts?.allowUnfollowedMirrors === true) return deps.revoke(dep.schemas.mirror, mirrorUID)
       // Reserve BEFORE the first await, so a concurrent remove on this client already
       // sees this one as gone (Promise.all over a DATA's mirrors cannot strand it).
+      // An override revoke is reserved too: a later checked remove must count it.
       const key = mirrorUID.toLowerCase()
+      const wasPending = pendingRemoves.has(key)
       pendingRemoves.add(key)
+      const release = () => {
+        if (!wasPending) pendingRemoves.delete(key)
+      }
+      if (opts?.allowUnfollowedMirrors !== true) {
+        try {
+          // Wallet and chain first, as add does: a read-only client gets
+          // WalletRequired, not a gate read error.
+          const ctx = deps.submitContext()
+          await ctx.assertChain?.()
+          await assertRemoveKeepsReadable(
+            deps.guardReadClient?.(dep.chainId) ?? deps.publicClient,
+            dep,
+            mirrorUID,
+            ctx.attester,
+            pendingRemoves,
+          )
+        } catch (err) {
+          release() // refused before any send: not pending
+          throw err
+        }
+      }
       try {
-        // Wallet and chain first, as add does: a read-only client gets WalletRequired,
-        // not a gate read error.
-        const ctx = deps.submitContext()
-        await ctx.assertChain?.()
-        await assertRemoveKeepsReadable(
-          deps.guardReadClient?.(dep.chainId) ?? deps.publicClient,
-          dep,
-          mirrorUID,
-          ctx.attester,
-          pendingRemoves,
-        )
         // The revoke returns once SENT, before it mines, so the UID stays reserved
         // for this client's lifetime: a later gate must not count a revoke still in
         // flight (sequential removes). A revoke that later fails on chain only makes
         // a later gate stricter.
         return await deps.revoke(dep.schemas.mirror, mirrorUID)
       } catch (err) {
-        pendingRemoves.delete(key) // refused, or never sent: not pending
+        // Release only when the send was provably never broadcast. An unknown
+        // outcome (EasSendUnknown) may still mine, so it stays reserved.
+        if (isDefiniteSendRefusal(err)) release()
         throw err
       }
     },

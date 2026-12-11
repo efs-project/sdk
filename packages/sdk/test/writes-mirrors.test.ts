@@ -22,7 +22,7 @@ import type { EfsDeployment, EfsSchemaUIDs } from '../src/chain/deployments.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
-import { MirrorsNotFollowed } from '../src/errors.js'
+import { EasSendUnknown, MirrorsNotFollowed } from '../src/errors.js'
 import { EfsError, LensRequired } from '../src/errors.js'
 import { identity, lens } from '../src/lenses/resolve.js'
 import type { EdgeSubmitContext } from '../src/writes/edge-submit.js'
@@ -702,7 +702,14 @@ describe('makeMirrorsNs', () => {
         attester: ATTESTER,
         revocationTime: 0n,
       },
-      layout: { raw?: number; slots?: number[]; guarded?: boolean; remover?: Address } = {},
+      layout: {
+        raw?: number
+        slots?: number[]
+        guarded?: boolean
+        remover?: Address
+        /** Make the revoke of this UID throw this error. */
+        failRevoke?: { uid: Hex; err: Error }
+      } = {},
     ) => {
       const revoked: Hex[] = []
       let reads = 0
@@ -744,6 +751,7 @@ describe('makeMirrorsNs', () => {
         submitContext: () => ({ ...base, attester: layout.remover ?? ATTESTER }),
         attester: () => ATTESTER,
         revoke: async (_schema, u) => {
+          if (layout.failRevoke?.uid === u) throw layout.failRevoke.err
           revoked.push(u)
           return uid(0xfee)
         },
@@ -830,6 +838,44 @@ describe('makeMirrorsNs', () => {
       // Nothing stays reserved after a refusal: a lone remove now goes through.
       await t.ns.remove(M2)
       expect(t.all()).toEqual([M2])
+    })
+
+    it('an override revoke is reserved too: a later checked remove refuses', async () => {
+      const t = setup([row(M1, IPFS), row(M2, IPFS)])
+      await t.ns.remove(M1, { allowUnfollowedMirrors: true })
+      await expect(t.ns.remove(M2)).rejects.toBeInstanceOf(MirrorsNotFollowed)
+      expect(t.all()).toEqual([M1])
+    })
+
+    it('a send with an unknown outcome stays reserved (it may still mine)', async () => {
+      const unknown = new EasSendUnknown('revoke', new Error('socket hang up'))
+      const t = setup([row(M1, IPFS), row(M2, IPFS)], undefined, {
+        failRevoke: { uid: M1, err: unknown },
+      })
+      await expect(t.ns.remove(M1)).rejects.toBe(unknown)
+      await expect(t.ns.remove(M2)).rejects.toBeInstanceOf(MirrorsNotFollowed)
+      expect(t.all()).toEqual([])
+    })
+
+    it('a definite send refusal releases the reservation (nothing was broadcast)', async () => {
+      const refused = new EfsError('user said no', { code: 'UserRejected' })
+      const t = setup([row(M1, IPFS), row(M2, IPFS)], undefined, {
+        failRevoke: { uid: M1, err: refused },
+      })
+      await expect(t.ns.remove(M1)).rejects.toBe(refused)
+      await t.ns.remove(M2)
+      expect(t.all()).toEqual([M2])
+    })
+
+    it('a refused retry does not drop an earlier reservation of the same UID', async () => {
+      const layout: Parameters<typeof setup>[2] = {}
+      const t = setup([row(M1, IPFS), row(M2, IPFS)], undefined, layout)
+      await t.ns.remove(M1) // sent; M1 reserved
+      // The retry of M1 passes the gate, then its send is definitely refused.
+      layout.failRevoke = { uid: M1, err: new EfsError('no', { code: 'UserRejected' }) }
+      await expect(t.ns.remove(M1)).rejects.toThrow('no')
+      // The first send of M1 is still in flight: M2 is now the last followed mirror.
+      await expect(t.ns.remove(M2)).rejects.toBeInstanceOf(MirrorsNotFollowed)
     })
 
     it("judges by the reader's window: a followed mirror below the newest 500 does not count", async () => {
