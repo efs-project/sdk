@@ -1049,6 +1049,16 @@ describe('read + read(ref)', () => {
       }
       const file = await read(ctx, '/docs/readme.md', { lens: LENS })
       expect(file.mirrorUsed, web3).toBe(dataUri)
+      // A skipped mirror is listed on the result with its reason; a read that was tried and
+      // failed (the :31337 store, refused by the mock) is not.
+      if (readsStore) expect(file.skippedMirrors, web3).toBeUndefined()
+      else {
+        expect(
+          file.skippedMirrors?.map((m) => m.uri),
+          web3,
+        ).toEqual([web3])
+        expect(file.skippedMirrors?.[0]?.reason, web3).toMatch(/names another chain than 31337/)
+      }
       expect(
         calls.some((c) => c.fn === 'chunkCount' || c.fn === 'getCode'),
         web3,

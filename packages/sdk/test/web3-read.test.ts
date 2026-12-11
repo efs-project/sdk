@@ -540,6 +540,31 @@ describe('fetchVerified reports a skipped web3:// mirror as skipped (contracts#7
     expect(res.attempts[0]?.skipped).toBe(true)
   })
 
+  // EFSRouter.test.ts: "Should fall through a dead (no-code) same-chain web3:// mirror to a
+  // good ipfs:// mirror, not 500". The SDK tries the dead store and logs the failure (it
+  // is a read, not a skip); a later mirror serves.
+  it('a dead same-chain store fails over to a later mirror, logged as a failure', async () => {
+    const DEAD = '0x00000000000000000000000000000000000dead1' as Address
+    const fetchImpl: typeof fetch = async () =>
+      new Response(content, { status: 200, headers: { 'content-length': String(content.length) } })
+    const client: Web3ReadClient = {
+      async readContract() {
+        // A call to an address with no code returns no data.
+        throw new ContractFunctionZeroDataError({ functionName: 'chunkCount' })
+      },
+      async getCode() {
+        return undefined
+      },
+    }
+    const res = await fetchVerified([`web3://${DEAD}`, 'https://ok.example/f'], hash, {
+      web3Reader: reader(client),
+      fetchImpl,
+    })
+    expect(res.mirrorUsed).toBe('https://ok.example/f')
+    expect(res.attempts[0]?.reason).toMatch(/has no code/)
+    expect(res.attempts[0]?.skipped).toBeUndefined()
+  })
+
   it('an ordinary failed web3:// read is not marked skipped', async () => {
     const res = await fetchVerified(
       [`web3://${MANAGER}`, `data:text/plain;base64,${Buffer.from(content).toString('base64')}`],

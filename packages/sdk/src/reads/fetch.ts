@@ -54,6 +54,7 @@ import type {
   FetchOptions,
   FileAttestations,
   ReadOpts,
+  SkippedMirror,
 } from '../types.js'
 import { attestationFor } from './attestations.js'
 import { LIVE_TRUST, type ReadContext, read as readContract } from './context.js'
@@ -239,6 +240,9 @@ export async function fetchRef(
       attestedContentType,
       resolvedBy,
       result.mirrorUsed,
+      result.attempts
+        .filter((a) => a.skipped === true)
+        .map((a) => ({ uri: a.uri, reason: a.reason })),
     )
   } catch (err) {
     // A caller CANCELLATION is not a mirror failure — it propagates
@@ -262,6 +266,7 @@ function makeEfsFile(
   contentType: string | undefined,
   hashAuthor: Address | undefined,
   mirrorUsed?: string,
+  skippedMirrors?: readonly SkippedMirror[],
 ): EfsFile {
   return {
     bytes,
@@ -274,6 +279,7 @@ function makeEfsFile(
     ...(contentType !== undefined ? { contentType } : {}),
     ...(hashAuthor !== undefined ? { hashAuthor } : {}),
     ...(mirrorUsed !== undefined ? { mirrorUsed } : {}),
+    ...(skippedMirrors !== undefined && skippedMirrors.length > 0 ? { skippedMirrors } : {}),
     text() {
       return new TextDecoder().decode(bytes)
     },
