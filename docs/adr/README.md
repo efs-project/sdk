@@ -69,3 +69,4 @@ Compact, scannable — one screen per ADR. Copy `_template.md`. The next number 
 - [ADR-0021 — Opt-in Swarm (`bzz://`) reads through caller-chosen gateways](./0021-opt-in-swarm-reads.md) _(superseded in part by ADR-0022)_
 - [ADR-0022 — Scan for Swarm keys in the URL readers actually fetch](./0022-swarm-key-scan-normalization.md)
 - [ADR-0023 — Skip `web3://` mirrors that name a path, a query or another chain](./0023-skip-web3-mirrors-the-router-redirects.md)
+- [ADR-0025 — Refuse writes whose mirrors the SDK's reads would follow none of](./0025-refuse-writes-the-sdk-cannot-read-back.md) _(0024 is taken by the held gas-split branch)_

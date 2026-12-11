@@ -50,7 +50,7 @@ import {
 } from '../reads/resolve.js'
 import type { WriteReceipt } from '../types.js'
 import { type EdgeSubmitContext, submitEdgePlan } from './edge-submit.js'
-import { buildMirrorPlan, validateMirrorUri } from './edge.js'
+import { buildMirrorPlan, checkMirrorsFollowed, validateMirrorUri } from './edge.js'
 
 /** Options for {@link MirrorsNs.add}. */
 export interface MirrorAddOptions {
@@ -166,7 +166,11 @@ export async function resolveMirrorTransport(
 export interface MirrorsNs {
   /** Publish one MIRROR (retrieval method) on an existing `dataUID`. ONE signature.
    * Resolves the transport anchor from `opts.transport` (explicit) or the URI scheme;
-   * throws `MissingTransport` if neither resolves. Does NOT supersede prior mirrors. */
+   * throws `MissingTransport` if neither resolves. Does NOT supersede prior mirrors.
+   * A mirror the SDK's reads will not follow (`mirrorNotFollowedReason`: a `web3://`
+   * path, query or other chain, `magnet:`, a custom scheme) is still published, and the
+   * receipt names it in `unfollowedMirrors` with the reader's reason. `add` does not
+   * check the file's other mirrors (ADR-0025 §6). */
   add(dataUID: Hex, opts: MirrorAddOptions): Promise<WriteReceipt>
   /** Revoke a MIRROR by its attestation UID (via `efs.eas.revoke`, MIRROR schema). */
   remove(mirrorUID: Hex): Promise<Hex>
@@ -219,8 +223,13 @@ export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
         opts.uri,
         opts.transport,
       )
+      // Not refused (ADR-0025 §6: `add` does not read the file's other mirrors), but
+      // never silent: the receipt names a mirror the SDK's reads will not follow, with the
+      // reader's own reason (the same rule, `mirrorNotFollowedReason`).
+      const unfollowed = checkMirrorsFollowed([opts.uri], dep.chainId, true, 'efs.mirrors.add')
       const plan = buildMirrorPlan(dep.schemas, dataUID, transportDefinition, opts.uri)
-      return submitEdgePlan(plan, ctx)
+      const receipt = await submitEdgePlan(plan, ctx)
+      return unfollowed.length > 0 ? { ...receipt, unfollowedMirrors: unfollowed } : receipt
     },
 
     remove: async (mirrorUID) => {

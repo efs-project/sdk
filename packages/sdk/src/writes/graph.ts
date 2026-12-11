@@ -82,7 +82,7 @@ import { SchemaEncoder } from '../eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../eas/schemas.js'
 import { EfsError } from '../errors.js'
 import { type CanonicalName, isCanonicalName } from '../names/segment.js'
-import { assertReservedPropertyValue, validateMirrorUri } from './edge.js'
+import { assertReservedPropertyValue, checkMirrorsFollowed, validateMirrorUri } from './edge.js'
 
 /** The zero address — `recipient` is 0x0 for every EFS write attestation. */
 export const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000' as const
@@ -261,6 +261,14 @@ export interface FileWriteBytesInput extends FileWriteGraphBaseInput {
    * `ipfs://…` + `ar://…`) must NOT share one transport, or later entries are
    * mislabeled on-chain. */
   readonly mirrors: readonly { uri: string; transportDefinition: Hex }[]
+  /** The deployment's chain id, for the mirror readability check (ADR-0023): a
+   * `web3://` mirror naming this chain is followed, one naming another is not.
+   * Omitted ⇒ any `:<digits>` chain suffix counts as another chain, as in the reader. */
+  readonly chainId?: number
+  /** Build the plan even when the SDK's reads would follow NONE of `mirrors`
+   * (see {@link MirrorsNotFollowed}). For publishing for the router or other
+   * clients only. */
+  readonly allowUnfollowedMirrors?: boolean
   /** Optional MIME content type; when present, emits the `contentType` reserved triplet. */
   readonly contentType?: string
   /** CANONICAL `contentHash` string (specs/10 §2.3, SDK ADR-0016): the
@@ -617,6 +625,15 @@ export function buildFileWriteGraph(input: FileWriteGraphInput): FileWriteGraph 
       )
     }
   }
+  // READ-BACK (ADR-0023): refuse a plan whose mirrors the SDK's reads follow none
+  // of — it would confirm and then never read back through the SDK. Same rule as
+  // the reader (`web3MirrorSkip`).
+  checkMirrorsFollowed(
+    input.mirrors.map((m) => m.uri),
+    input.chainId,
+    input.allowUnfollowedMirrors,
+    'EFS write plan',
+  )
   // METADATA CORRESPONDENCE (r3741586938): the reserved triplets persist into
   // PERMANENT value-interned records, and the ContentHash brand checks FORMAT
   // only — a stale hash bricks every fail-closed read (readText etc. reject

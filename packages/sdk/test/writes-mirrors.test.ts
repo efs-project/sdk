@@ -521,6 +521,38 @@ describe('makeMirrorsNs', () => {
     )
   })
 
+  it('add publishes a mirror the SDK will not follow, and the receipt names it (ADR-0025 §6)', async () => {
+    const STORE = '0x00000000000000000000000000000000000057a1'
+    const mk = () => {
+      const { ctx, calls } = makeSubmitCtx()
+      const ns = makeMirrorsNs({
+        getDeployment: () => deployment,
+        publicClient: makeReadClient(() => {
+          throw new Error('explicit transport should not read')
+        }) as never,
+        submitContext: () => ctx,
+        attester: () => ATTESTER,
+        revoke: async () => uid(0xfee),
+      })
+      return { ns, calls }
+    }
+    // A path mirror (EFSRouter.test.ts "path mirror"): sent, not refused, but named.
+    const a = mk()
+    const receipt = await a.ns.add(DATA, {
+      uri: `web3://${STORE}/logo.png`,
+      transport: uid(0xe5b1),
+    })
+    expect(a.calls).toHaveLength(1)
+    expect(receipt.unfollowedMirrors).toEqual([
+      { uri: `web3://${STORE}/logo.png`, reason: expect.stringMatching(/names a path or query/) },
+    ])
+    expect(receipt.sdkCannotReadBack).toBeUndefined() // add does not read the file's other mirrors (ADR-0025 §6)
+    // A bare same-chain store: followed, no note.
+    const b = mk()
+    const plain = await b.ns.add(DATA, { uri: `web3://${STORE}`, transport: uid(0xe5b1) })
+    expect(plain.unfollowedMirrors).toBeUndefined()
+  })
+
   it('REFUSES an explicit transport outside /transports/ before broadcasting (r3741818438)', async () => {
     // mirrors.add takes `opts.transport` verbatim; the standalone plan is now
     // stamped so the boundary gate runs — an arbitrary/stale UID must not

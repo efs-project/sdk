@@ -25,6 +25,7 @@ export {
 
 export {
   fetchVerified,
+  mirrorNotFollowedReason,
   AllMirrorsFailedError,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_MAX_BYTES,
@@ -39,6 +40,7 @@ export {
   readWeb3Bytes,
   parseWeb3Uri,
   classifyWeb3Uri,
+  web3MirrorSkip,
   Web3ReadError,
   Web3MirrorSkippedError,
   type Web3ReadClient,

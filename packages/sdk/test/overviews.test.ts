@@ -43,6 +43,7 @@ describe('buildFileWriteGraph — Overview `system` TAG before placement (ADR-00
     mirrors: [
       { uri: `web3://0x${'ab'.repeat(20)}:31337`, transportDefinition: uid(0x200) },
     ] as const,
+    chainId: 31337, // the mirror names this chain (ADR-0025: without it, any chain suffix is unfollowed)
     contentType: 'text/markdown',
     contentHash: hashContent(new Uint8Array([1, 2, 3])),
     size: 3n,
@@ -532,5 +533,23 @@ describe('setOverview — orchestrator (ADR-0011)', () => {
     const err = await setOverview('/docs', '# hi', ctx).catch((e) => e)
     expect((err as { code?: string }).code).toBe('WrongChain')
     expect(resolveCalled).toBe(false) // /tags/system resolution never ran
+  })
+  it('refuses unfollowed caller mirrors BEFORE any read (ADR-0025)', async () => {
+    let reads = 0
+    const ctx = {
+      deployment: { chainId: 31337 },
+      resolveAnchorPath: async () => {
+        reads++
+        return ZERO // a missing /tags/system must not mask the refusal
+      },
+      assertChain: async () => {
+        reads++
+      },
+    } as unknown as OverviewWriteContext
+    const err = await setOverview('/docs', '# hi', ctx, {
+      mirrors: [`web3://0x${'ab'.repeat(20)}/README.md`],
+    }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('MirrorsNotFollowed')
+    expect(reads).toBe(0)
   })
 })

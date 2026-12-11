@@ -43,7 +43,7 @@ import {
   splitPath,
 } from '../reads/resolve.js'
 import type { AccountProfile, WriteOptions, WriteReceipt } from '../types.js'
-import { assertContentType, validateMirrorUri } from './edge.js'
+import { assertContentType, checkMirrorsFollowed, validateMirrorUri } from './edge.js'
 import { buildFileWriteGraph } from './graph.js'
 import {
   type CompletedOnchainStorage,
@@ -200,16 +200,16 @@ export async function resolveMirrors(
   //    must label each MIRROR with its own /transports/<scheme> anchor, not the first
   //    URI's. (An explicit `opts.transportDefinition` still wins for every entry.)
   if (opts?.mirrors !== undefined) {
+    // Per element (not just a non-empty array): an explicit `opts.transportDefinition`
+    // makes `transportDefinitionFor` return before the scheme check, so an empty OR
+    // oversized URI would otherwise map into the MIRROR plan — MirrorResolver rejects
+    // both, and in `fs.write` that L2 revert lands AFTER the L1 DATA has mined,
+    // orphaning a partial write. Fail closed first.
+    for (const uri of opts.mirrors) validateMirrorUri(uri, 'EFS write')
     return {
       storageTxCount: 0, // caller hosts the bytes — the SDK sends no storage tx
       mirrors: await Promise.all(
         opts.mirrors.map(async (uri) => {
-          // Validate each URI per element (not just a non-empty array): an explicit
-          // `opts.transportDefinition` makes `transportDefinitionFor` return before the
-          // scheme check, so an empty OR oversized URI would otherwise map into the MIRROR
-          // plan — MirrorResolver rejects both, and in `fs.write` that L2 revert lands
-          // AFTER the L1 DATA has mined, orphaning a partial write. Fail closed first.
-          validateMirrorUri(uri, 'EFS write')
           return {
             uri,
             transportDefinition: await transportDefinitionFor(
@@ -369,6 +369,23 @@ export function assertContentBytes(
 }
 
 /**
+ * The pure caller-mirror preflight (ADR-0025): validate each `opts.mirrors` URI, then
+ * refuse the set when the SDK's reads would follow none of it. No RPC, so callers run
+ * it before any read (`fs.write`, `setOverview`). Returns the unfollowed mirrors
+ * (empty with no caller mirrors: the default on-chain store is always followed).
+ *
+ * @throws {MirrorsNotFollowed} / {@link EfsError} `InvalidArgument`, `MissingTransport`.
+ */
+export function preflightCallerMirrors(
+  chainId: number,
+  opts: WriteOptions | undefined,
+): { uri: string; reason: string }[] {
+  if (opts?.mirrors === undefined || opts.mirrors.length === 0) return []
+  for (const uri of opts.mirrors) validateMirrorUri(uri, 'EFS write')
+  return checkMirrorsFollowed(opts.mirrors, chainId, opts.allowUnfollowedMirrors, 'EFS write')
+}
+
+/**
  * Execute a Tier-1 file write end to end. See the module doc for the pipeline.
  *
  * @throws {ParentNotFoundError} the parent folder does not exist and
@@ -431,6 +448,12 @@ export async function writeFileTier1(
   // so the DATA layer mines on the deployment chain and the dependent anchor/MIRROR layer
   // reverts. Fail closed before any planning read informs the plan. (storeOnchain + the
   // layered submitter re-assert again before each of their own txs.)
+  // READ-BACK (ADR-0025), before any RPC: refuse caller mirrors the SDK's reads would
+  // follow none of. Pure, so it runs ahead of the planning reads and no read failure
+  // can mask it. (The default on-chain store, a bare same-chain web3://<manager>, is
+  // always followed.)
+  const unfollowedMirrors = preflightCallerMirrors(deployment.chainId, opts)
+
   await ctx.assertChain?.()
 
   // 1. Content identity (specs/10: canonical f1220… multihash) + size.
@@ -527,6 +550,8 @@ export async function writeFileTier1(
     path,
     content: { kind: 'bytes', bytes: content },
     mirrors,
+    chainId: deployment.chainId,
+    ...(opts?.allowUnfollowedMirrors === true ? { allowUnfollowedMirrors: true } : {}),
     ...(opts?.contentType !== undefined ? { contentType: opts.contentType } : {}),
     // specs/10 §2.3 (SDK ADR-0016): the `contentHash` PROPERTY value is the
     // CANONICAL multibase-multihash string `f1220<64 lowercase hex>` (sha2-256).
@@ -617,8 +642,9 @@ export async function writeFileTier1(
   // blind fs.write retry (rejected first EAS prompt, chain drift, layer
   // failure) would deploy duplicates. With `storage` attached, recovery passes
   // `storage.web3Uri` as an explicit mirror and pays zero storage gas.
+  let receipt: WriteReceipt
   try {
-    return await submitter.submit(plan, submitterCtx)
+    receipt = await submitter.submit(plan, submitterCtx)
   } catch (err) {
     if (storage !== undefined) {
       if (
@@ -647,6 +673,14 @@ export async function writeFileTier1(
       }
     }
     throw err
+  }
+  // Say in the result what the SDK will not read back (ADR-0025). A new object,
+  // after the try: the submitter's receipt is never mutated.
+  if (unfollowedMirrors.length === 0) return receipt
+  return {
+    ...receipt,
+    unfollowedMirrors,
+    ...(unfollowedMirrors.length === mirrors.length ? { sdkCannotReadBack: true as const } : {}),
   }
 }
 
