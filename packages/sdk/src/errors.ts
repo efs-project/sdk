@@ -506,9 +506,15 @@ export class ContentHashMismatch extends EfsError {
 export class MirrorsNotFollowed extends EfsError {
   override name = 'MirrorsNotFollowed'
   readonly mirrors: readonly { readonly uri: string; readonly reason: string }[]
-  constructor(verb: string, mirrors: readonly { uri: string; reason: string }[]) {
+  /** @param headline replaces the default write message (used by `efs.mirrors.remove`). */
+  constructor(
+    verb: string,
+    mirrors: readonly { uri: string; reason: string }[],
+    headline?: string,
+  ) {
     super(
-      `${verb}: refused before sending anything. The SDK's reads follow none of this write's mirrors, so the file would confirm on chain and never read back through the SDK. The router or another reader may still serve the file. Add a mirror the SDK reads, or pass \`allowUnfollowedMirrors: true\` to publish anyway.`,
+      headline ??
+        `${verb}: refused before sending anything. The SDK's reads follow none of this write's mirrors, so the file would confirm on chain and never read back through the SDK. The router or another reader may still serve the file. Add a mirror the SDK reads, or pass \`allowUnfollowedMirrors: true\` to publish anyway.`,
       {
         code: 'MirrorsNotFollowed',
         details: mirrors.map((m) => `- ${m.reason}`).join('\n'),

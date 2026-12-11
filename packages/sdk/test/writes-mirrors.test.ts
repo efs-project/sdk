@@ -22,6 +22,7 @@ import type { EfsDeployment, EfsSchemaUIDs } from '../src/chain/deployments.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
+import { EasSendUnknown, MirrorsNotFollowed } from '../src/errors.js'
 import { EfsError, LensRequired } from '../src/errors.js'
 import { identity, lens } from '../src/lenses/resolve.js'
 import type { EdgeSubmitContext } from '../src/writes/edge-submit.js'
@@ -675,6 +676,254 @@ describe('makeMirrorsNs', () => {
     const tx = await mirrors.remove(mirrorUID)
     expect(tx).toBe(uid(0xfee))
     expect(revokeCall).toEqual({ schema: SCHEMAS.mirror, uid: mirrorUID })
+  })
+
+  describe('remove keeps the file readable through the SDK (ADR-0025)', () => {
+    const DATA_UID = uid(0xda7a)
+    const M1 = uid(0x3141)
+    const M2 = uid(0x3142)
+    const IPFS = 'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d'
+    const PATH = `web3://0x${'57'.repeat(20)}/logo.png`
+    const row = (u: Hex, uri: string) => ({
+      uid: u,
+      transportDefinition: uid(0xe5b1),
+      uri,
+      attester: ATTESTER,
+      timestamp: 1n,
+    })
+    /** `rows` sit at physical slots: `slots[i]` (default i) out of `raw` (default
+     * rows.length). getDataMirrors serves the window [start, start+len) of the raw
+     * array, as FileView does. */
+    const setup = (
+      rows: ReturnType<typeof row>[],
+      att: Record<string, unknown> = {
+        schema: SCHEMAS.mirror,
+        refUID: DATA_UID,
+        attester: ATTESTER,
+        revocationTime: 0n,
+      },
+      layout: {
+        raw?: number
+        slots?: number[]
+        guarded?: boolean
+        remover?: Address
+        /** Make the revoke of this UID throw this error. */
+        failRevoke?: { uid: Hex; err: Error }
+      } = {},
+    ) => {
+      const revoked: Hex[] = []
+      let reads = 0
+      let guardedReads = 0
+      const raw = layout.raw ?? rows.length
+      const slotOf = (i: number) => layout.slots?.[i] ?? i
+      const handler = (fn: string, args: readonly unknown[]) => {
+        reads++
+        if (fn === 'getAttestation') return att
+        if (fn === 'getReferencingBySchemaAndAttesterCount') return BigInt(raw)
+        if (fn === 'getDataMirrors') {
+          const start = Number(args[2] as bigint)
+          const len = Number(args[3] as bigint)
+          return rows.filter((_, i) => slotOf(i) >= start && slotOf(i) < start + len)
+        }
+        throw new Error(`unexpected ${fn}`)
+      }
+      const base = makeSubmitCtx().ctx
+      const ns = makeMirrorsNs({
+        getDeployment: () => deployment,
+        publicClient: makeReadClient(
+          layout.guarded
+            ? () => {
+                throw new Error('the unguarded client must not be read')
+              }
+            : handler,
+        ) as never,
+        ...(layout.guarded
+          ? {
+              guardReadClient: (chainId: number) => {
+                expect(chainId).toBe(deployment.chainId)
+                return makeReadClient((fn, args) => {
+                  guardedReads++
+                  return handler(fn, args)
+                }) as never
+              },
+            }
+          : {}),
+        submitContext: () => ({ ...base, attester: layout.remover ?? ATTESTER }),
+        attester: () => ATTESTER,
+        revoke: async (_schema, u) => {
+          if (layout.failRevoke?.uid === u) throw layout.failRevoke.err
+          revoked.push(u)
+          return uid(0xfee)
+        },
+      })
+      return {
+        ns,
+        revoked: () => revoked[revoked.length - 1],
+        all: () => revoked,
+        reads: () => reads,
+        guardedReads: () => guardedReads,
+      }
+    }
+
+    it('REFUSES removing the only followed mirror, before anything is sent', async () => {
+      const t = setup([row(M1, IPFS), row(M2, PATH)])
+      const err = await t.ns.remove(M1).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(MirrorsNotFollowed)
+      expect((err as MirrorsNotFollowed).message).toMatch(/would leave .* no mirror on DATA/)
+      expect((err as MirrorsNotFollowed).message).toMatch(
+        /router or another reader may still serve/,
+      )
+      expect((err as MirrorsNotFollowed).mirrors.map((m) => m.uri)).toEqual([PATH])
+      expect(t.revoked()).toBeUndefined()
+    })
+
+    it('REFUSES removing the very last mirror', async () => {
+      const t = setup([row(M1, IPFS)])
+      await expect(t.ns.remove(M1)).rejects.toThrowError(/it is the only active mirror/)
+      expect(t.revoked()).toBeUndefined()
+    })
+
+    it('removes when another followed mirror remains', async () => {
+      const t = setup([row(M1, IPFS), row(M2, `web3://0x${'57'.repeat(20)}`)])
+      await t.ns.remove(M1)
+      expect(t.revoked()).toBe(M1)
+    })
+
+    it('always removes a mirror the SDK never followed, even with no followed mirror left', async () => {
+      // Removing it changes nothing a read can do: it was never followed.
+      const t = setup([row(M2, PATH)])
+      await t.ns.remove(M2)
+      expect(t.revoked()).toBe(M2)
+    })
+
+    it('allowUnfollowedMirrors revokes anyway, with no gate reads', async () => {
+      const t = setup([row(M1, IPFS)])
+      await t.ns.remove(M1, { allowUnfollowedMirrors: true })
+      expect(t.revoked()).toBe(M1)
+      expect(t.reads()).toBe(0)
+    })
+
+    it('a read-only client gets WalletRequired before any gate read', async () => {
+      let reads = 0
+      const ns = makeMirrorsNs({
+        getDeployment: () => deployment,
+        publicClient: makeReadClient(() => {
+          reads++
+          return undefined
+        }) as never,
+        submitContext: () => {
+          throw Object.assign(new Error('no wallet'), { code: 'WalletRequired' })
+        },
+        attester: () => undefined,
+        revoke: async () => uid(0xfee),
+      })
+      const err = await ns.remove(M1).catch((e: unknown) => e)
+      expect((err as { code?: string }).code).toBe('WalletRequired')
+      expect(reads).toBe(0)
+    })
+
+    it('sequential removes on one client: the second sees the first as gone and refuses', async () => {
+      // The revoke returns when SENT; chain state still shows M1 active.
+      const t = setup([row(M1, IPFS), row(M2, `web3://0x${'57'.repeat(20)}`)])
+      await t.ns.remove(M1)
+      await expect(t.ns.remove(M2)).rejects.toThrowError(/revoke already sent/)
+      expect(t.all()).toEqual([M1])
+    })
+
+    it('parallel removes on one client cannot strand the file either', async () => {
+      const t = setup([row(M1, IPFS), row(M2, `web3://0x${'57'.repeat(20)}`)])
+      const results = await Promise.allSettled([t.ns.remove(M1), t.ns.remove(M2)])
+      expect(results.every((r) => r.status === 'rejected')).toBe(true) // safe side: both refused
+      expect(t.all()).toEqual([])
+      // Nothing stays reserved after a refusal: a lone remove now goes through.
+      await t.ns.remove(M2)
+      expect(t.all()).toEqual([M2])
+    })
+
+    it('an override revoke is reserved too: a later checked remove refuses', async () => {
+      const t = setup([row(M1, IPFS), row(M2, IPFS)])
+      await t.ns.remove(M1, { allowUnfollowedMirrors: true })
+      await expect(t.ns.remove(M2)).rejects.toBeInstanceOf(MirrorsNotFollowed)
+      expect(t.all()).toEqual([M1])
+    })
+
+    it('a send with an unknown outcome stays reserved (it may still mine)', async () => {
+      const unknown = new EasSendUnknown('revoke', new Error('socket hang up'))
+      const t = setup([row(M1, IPFS), row(M2, IPFS)], undefined, {
+        failRevoke: { uid: M1, err: unknown },
+      })
+      await expect(t.ns.remove(M1)).rejects.toBe(unknown)
+      await expect(t.ns.remove(M2)).rejects.toBeInstanceOf(MirrorsNotFollowed)
+      expect(t.all()).toEqual([])
+    })
+
+    it('a definite send refusal releases the reservation (nothing was broadcast)', async () => {
+      const refused = new EfsError('user said no', { code: 'UserRejected' })
+      const t = setup([row(M1, IPFS), row(M2, IPFS)], undefined, {
+        failRevoke: { uid: M1, err: refused },
+      })
+      await expect(t.ns.remove(M1)).rejects.toBe(refused)
+      await t.ns.remove(M2)
+      expect(t.all()).toEqual([M2])
+    })
+
+    it('a refused retry does not drop an earlier reservation of the same UID', async () => {
+      const layout: Parameters<typeof setup>[2] = {}
+      const t = setup([row(M1, IPFS), row(M2, IPFS)], undefined, layout)
+      await t.ns.remove(M1) // sent; M1 reserved
+      // The retry of M1 passes the gate, then its send is definitely refused.
+      layout.failRevoke = { uid: M1, err: new EfsError('no', { code: 'UserRejected' }) }
+      await expect(t.ns.remove(M1)).rejects.toThrow('no')
+      // The first send of M1 is still in flight: M2 is now the last followed mirror.
+      await expect(t.ns.remove(M2)).rejects.toBeInstanceOf(MirrorsNotFollowed)
+    })
+
+    it("judges by the reader's window: a followed mirror below the newest 500 does not count", async () => {
+      // raw = 600: the reader scans slots [100, 600). M2 (followed) sits at slot 10.
+      const t = setup([row(M1, IPFS), row(M2, IPFS)], undefined, { raw: 600, slots: [550, 10] })
+      await expect(t.ns.remove(M1)).rejects.toBeInstanceOf(MirrorsNotFollowed)
+      // And a mirror outside the window is not the gate's business: left to the revoke.
+      await t.ns.remove(M2)
+      expect(t.revoked()).toBe(M2)
+    })
+
+    it('reads through the chain-guarded client pinned to the deployment chain', async () => {
+      const t = setup([row(M1, IPFS)], undefined, { guarded: true })
+      await expect(t.ns.remove(M1)).rejects.toBeInstanceOf(MirrorsNotFollowed)
+      expect(t.guardedReads()).toBeGreaterThan(0)
+    })
+
+    it('matches the UID in any hex case, and a mirror on another chain does not count', async () => {
+      const otherChain = `web3://0x${'57'.repeat(20)}:1`
+      const t = setup([row(M1, IPFS), row(M2, otherChain)])
+      await expect(t.ns.remove(M1.toUpperCase().replace('0X', '0x') as Hex)).rejects.toBeInstanceOf(
+        MirrorsNotFollowed,
+      )
+    })
+
+    it('skips the gate for a remover who is not the attester (EAS refuses that revoke itself)', async () => {
+      const t = setup([row(M1, IPFS)], undefined, { remover: addr(0xbad) })
+      await t.ns.remove(M1)
+      expect(t.revoked()).toBe(M1)
+    })
+
+    it('leaves a non-MIRROR or already-revoked UID to the revoke (refuses only on evidence)', async () => {
+      const notMirror = setup([row(M1, IPFS)], {
+        schema: SCHEMAS.data,
+        refUID: DATA_UID,
+        attester: ATTESTER,
+      })
+      await notMirror.ns.remove(M1)
+      expect(notMirror.revoked()).toBe(M1)
+      const gone = setup([row(M1, IPFS)], {
+        schema: SCHEMAS.mirror,
+        refUID: DATA_UID,
+        attester: ATTESTER,
+        revocationTime: 5n,
+      })
+      await gone.ns.remove(M1)
+      expect(gone.revoked()).toBe(M1)
+    })
   })
 
   it('list pages by RAW count — a revoked hole never truncates the scan (r3740924418)', async () => {

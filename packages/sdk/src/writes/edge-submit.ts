@@ -30,7 +30,8 @@ import {
 /** The chain/wallet context an edge/value submit needs (the file write's
  * {@link SubmitContext} plus the attester the receipt records). */
 export interface EdgeSubmitContext extends SubmitContext {
-  /** The EIP-155 chain id (informational; carried for parity with file writes). */
+  /** The EIP-155 chain id. The readability gates classify `web3://` mirrors against
+   * it, as the reader does (ADR-0026). */
   readonly chainId: number
   /** The attester the write authors under (the connected wallet). */
   readonly attester: Address

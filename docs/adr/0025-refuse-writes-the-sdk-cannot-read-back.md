@@ -1,6 +1,6 @@
 # ADR-0025: Refuse writes whose mirrors the SDK's reads would follow none of
 
-**Status:** Accepted
+**Status:** Accepted (decision 6 superseded in part by ADR-0026)
 **Date:** 2026-12-10
 **Related:** ADR-0023 (which mirrors the SDK skips), PR #31
 
