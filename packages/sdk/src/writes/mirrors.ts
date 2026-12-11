@@ -31,9 +31,11 @@
 
 import type { Address, Hex } from 'viem'
 import type { EfsDeployment } from '../chain/deployments.js'
-import { EfsError } from '../errors.js'
+import { easAbi } from '../eas/abi.js'
+import { EfsError, MirrorsNotFollowed } from '../errors.js'
 import { graphLensAttesters } from '../lenses/input.js'
 import type { Lens } from '../lenses/resolve.js'
+import { mirrorNotFollowedReason } from '../mirror/fetch.js'
 import {
   summarizeUri,
   transportAnchorSegment,
@@ -63,6 +65,14 @@ export interface MirrorAddOptions {
    * this for any scheme the SDK cannot derive automatically (the deployment has no
    * `transports` entry and there is no `/transports/<scheme>` anchor on-chain). */
   transport?: Hex
+}
+
+/** Options for {@link MirrorsNs.remove}. */
+export interface MirrorRemoveOptions {
+  /** Revoke even when it leaves the mirror's attester no mirror on the DATA that the
+   * SDK's reads follow (ADR-0025). Without it such a remove throws
+   * `MirrorsNotFollowed` before anything is sent. */
+  allowUnfollowedMirrors?: boolean
 }
 
 /** Options for {@link MirrorsNs.list} (lens-scoped, like the other reads). */
@@ -172,8 +182,12 @@ export interface MirrorsNs {
    * receipt names it in `unfollowedMirrors` with the reader's reason. `add` does not
    * check the file's other mirrors (ADR-0025 §6). */
   add(dataUID: Hex, opts: MirrorAddOptions): Promise<WriteReceipt>
-  /** Revoke a MIRROR by its attestation UID (via `efs.eas.revoke`, MIRROR schema). */
-  remove(mirrorUID: Hex): Promise<Hex>
+  /** Revoke a MIRROR by its attestation UID (via `efs.eas.revoke`, MIRROR schema).
+   * Refuses (`MirrorsNotFollowed`, before anything is sent) when the mirror is one the
+   * SDK's reads follow and its attester would have no other such mirror on the DATA:
+   * the file would stop reading back through the SDK (ADR-0025). Removing a mirror the
+   * SDK never follows is always allowed. `opts.allowUnfollowedMirrors` revokes anyway. */
+  remove(mirrorUID: Hex, opts?: MirrorRemoveOptions): Promise<Hex>
   /** The active mirrors on `dataUID`, one per row the lens attester(s) authored
    * (lens-scoped on-chain via `getDataMirrors`; revoked excluded). `lens` defaults to
    * the connected attester. */
@@ -198,6 +212,54 @@ export interface MirrorsNsDeps {
   readonly attester: () => Address | undefined
   /** Revoke a UID under a schema (wired to `efs.eas.revoke`). */
   readonly revoke: (schema: Hex, uid: Hex) => Promise<Hex>
+}
+
+/**
+ * ADR-0025 for `mirrors.remove`: refuse to revoke the LAST mirror its attester holds on
+ * the DATA that the SDK's reads follow. Reads the mirror (EAS), then that attester's
+ * active mirrors on the DATA (the reader's own scan), and asks the reader's per-mirror
+ * decision. Anything it cannot place (not a MIRROR, already revoked, outside the
+ * reader's window) is left to the revoke itself: the gate only refuses on evidence.
+ *
+ * @throws {MirrorsNotFollowed} when the revoke would leave no followed mirror.
+ */
+async function assertRemoveKeepsReadable(
+  pc: ReadPublicClient,
+  dep: EfsDeployment,
+  mirrorUID: Hex,
+): Promise<void> {
+  const att = await read<
+    { schema?: Hex; refUID?: Hex; attester?: Address; revocationTime?: bigint } | undefined
+  >(pc, {
+    address: dep.contracts.eas,
+    abi: easAbi,
+    functionName: 'getAttestation',
+    args: [mirrorUID],
+  })
+  if (
+    att?.schema === undefined ||
+    att.schema.toLowerCase() !== dep.schemas.mirror.toLowerCase() ||
+    att.refUID === undefined ||
+    att.attester === undefined ||
+    (att.revocationTime ?? 0n) !== 0n
+  ) {
+    return
+  }
+  const rows = await scanActiveMirrors(pc, dep, att.refUID, att.attester)
+  const removed = rows.find((r) => r.uid.toLowerCase() === mirrorUID.toLowerCase())
+  if (removed === undefined) return
+  if (mirrorNotFollowedReason(removed.uri, dep.chainId) !== undefined) return // never followed
+  const others = rows.filter((r) => r.uid.toLowerCase() !== mirrorUID.toLowerCase())
+  if (others.some((r) => mirrorNotFollowedReason(r.uri, dep.chainId) === undefined)) return
+  const left = others.map((r) => ({
+    uri: summarizeUri(r.uri),
+    reason: mirrorNotFollowedReason(r.uri, dep.chainId) ?? '',
+  }))
+  throw new MirrorsNotFollowed(
+    'efs.mirrors.remove',
+    left,
+    `efs.mirrors.remove: refused before sending anything. Revoking ${mirrorUID} would leave ${att.attester} no mirror on DATA ${att.refUID} that the SDK's reads follow (${others.length === 0 ? 'it is the only active mirror' : `the ${others.length} left are not followed`}), so the file would stop reading back through the SDK. The router or another reader may still serve it. Add a mirror the SDK reads first, or pass \`allowUnfollowedMirrors: true\` to revoke anyway.`,
+  )
 }
 
 /** Construct the `efs.mirrors.*` namespace bound to a client's deps. */
@@ -232,8 +294,15 @@ export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
       return unfollowed.length > 0 ? { ...receipt, unfollowedMirrors: unfollowed } : receipt
     },
 
-    remove: async (mirrorUID) => {
+    remove: async (mirrorUID, opts) => {
       const dep = deps.getDeployment()
+      if (opts?.allowUnfollowedMirrors !== true) {
+        await assertRemoveKeepsReadable(
+          deps.guardReadClient?.(dep.chainId) ?? deps.publicClient,
+          dep,
+          mirrorUID,
+        )
+      }
       return deps.revoke(dep.schemas.mirror, mirrorUID)
     },
 

@@ -8,8 +8,9 @@
  * those writes makes `attester` the `resolvedBy` of the resulting path, and reads
  * scope BOTH halves of retrieval metadata to `resolvedBy`:
  *
- *   1. an ACTIVE MIRROR by `attester` — else `read()` fails `AllMirrorsFailed`
- *      ({@link hasActiveMirror}, the same newest-window scan the reader uses);
+ *   1. an ACTIVE MIRROR by `attester` that the reader FOLLOWS — else `read()` fails
+ *      `AllMirrorsFailed` ({@link hasFollowedMirror}: the reader's newest-window scan
+ *      and its own per-mirror decision, ADR-0025);
  *   2. a well-formed `contentHash` PROPERTY bound by `attester` — else the strict
  *      reads throw `MissingContentHash` (no claim) or `MalformedClaim` (a claim
  *      `decodeContentHash` rejects — the exact test `verifyContent` applies).
@@ -33,11 +34,16 @@ import { type DecodedContentHash, decodeContentHash } from '../content/hash.js'
 import { easAbi } from '../eas/abi.js'
 import { type ReadContext, read } from './context.js'
 import { type ReservedPropertyAddresses, readReservedPropertyAt } from './file.js'
-import { hasActiveMirror } from './mirror-scan.js'
+import { hasFollowedMirror } from './mirror-scan.js'
 
-/** Where the readability predicate reads: the mirror scan's indexer + MIRROR
- * schema, plus the reserved-property lookup's addresses. */
-export type ReadabilityAddresses = ReservedPropertyAddresses & { mirrorSchema: Hex }
+/** Where the readability predicate reads: the mirror scan's indexer, FileView and
+ * MIRROR schema, the chain id the reader classifies `web3://` mirrors against, plus
+ * the reserved-property lookup's addresses. */
+export type ReadabilityAddresses = ReservedPropertyAddresses & {
+  mirrorSchema: Hex
+  fileView: Address
+  chainId: number
+}
 
 /** The {@link ReadabilityAddresses} of a deployment. */
 export function readabilityAddresses(dep: EfsDeployment): ReadabilityAddresses {
@@ -47,6 +53,8 @@ export function readabilityAddresses(dep: EfsDeployment): ReadabilityAddresses {
     eas: dep.contracts.eas,
     propertySchema: dep.schemas.property,
     mirrorSchema: dep.schemas.mirror,
+    fileView: dep.contracts.fileView,
+    chainId: dep.chainId,
   }
 }
 
@@ -81,9 +89,14 @@ export async function readabilityGap(
   attester: Address,
 ): Promise<ReadabilityGap | undefined> {
   const [mirrored, hash, dataAtt] = await Promise.all([
-    hasActiveMirror(
+    hasFollowedMirror(
       publicClient,
-      { indexer: where.indexer, mirrorSchema: where.mirrorSchema },
+      {
+        indexer: where.indexer,
+        fileView: where.fileView,
+        mirrorSchema: where.mirrorSchema,
+        chainId: where.chainId,
+      },
       dataUID,
       attester,
     ),
@@ -130,11 +143,11 @@ export async function readabilityGap(
 export function readabilityGapHelp(gap: ReadabilityGap, dataUID: Hex, attester: Address): string {
   const missing =
     gap === 'mirror'
-      ? `has NO active mirror authored by ${attester} — every read() would fail AllMirrorsFailed`
+      ? `has NO active mirror authored by ${attester} that the SDK's reads follow (none, or only a web3:// path, query or other-chain mirror, magnet:, or a custom scheme: ADR-0025) — every read() would fail AllMirrorsFailed`
       : gap === 'contentHash'
         ? `has no \`contentHash\` attested by ${attester} — readText/readBytes/readJson would throw MissingContentHash`
         : gap === 'malformed-contentHash'
           ? `carries a MALFORMED \`contentHash\` attested by ${attester} — readText/readBytes/readJson would throw MalformedClaim`
           : `carries a \`contentHash\` attested by ${attester} that CONTRADICTS the DATA author's own claim (same hash function, different digest) — at most one matches the bytes, so a strict read under the other throws ContentHashMismatch`
-  return `the DATA ${dataUID} ${missing}. Reads scope retrieval metadata to the resolving attester, so ${attester} needs BOTH: (1) an active mirror — efs.mirrors.add(${dataUID}, { uri, … }) — AND (2) the contentHash — efs.props.set(${dataUID}, 'contentHash', hashContent(bytes)) (or copy the author's value from efs.props.get(${dataUID}, 'contentHash', { lens: author }))`
+  return `the DATA ${dataUID} ${missing}. Reads scope retrieval metadata to the resolving attester, so ${attester} needs BOTH: (1) an active mirror the SDK follows — efs.mirrors.add(${dataUID}, { uri, … }) — AND (2) the contentHash — efs.props.set(${dataUID}, 'contentHash', hashContent(bytes)) (or copy the author's value from efs.props.get(${dataUID}, 'contentHash', { lens: author }))`
 }

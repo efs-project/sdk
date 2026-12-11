@@ -22,6 +22,7 @@ import type { EfsDeployment, EfsSchemaUIDs } from '../src/chain/deployments.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
+import { MirrorsNotFollowed } from '../src/errors.js'
 import { EfsError, LensRequired } from '../src/errors.js'
 import { identity, lens } from '../src/lenses/resolve.js'
 import type { EdgeSubmitContext } from '../src/writes/edge-submit.js'
@@ -675,6 +676,106 @@ describe('makeMirrorsNs', () => {
     const tx = await mirrors.remove(mirrorUID)
     expect(tx).toBe(uid(0xfee))
     expect(revokeCall).toEqual({ schema: SCHEMAS.mirror, uid: mirrorUID })
+  })
+
+  describe('remove keeps the file readable through the SDK (ADR-0025)', () => {
+    const DATA_UID = uid(0xda7a)
+    const M1 = uid(0x3141)
+    const M2 = uid(0x3142)
+    const IPFS = 'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d'
+    const PATH = `web3://0x${'57'.repeat(20)}/logo.png`
+    const row = (u: Hex, uri: string) => ({
+      uid: u,
+      transportDefinition: uid(0xe5b1),
+      uri,
+      attester: ATTESTER,
+      timestamp: 1n,
+    })
+    const setup = (
+      rows: ReturnType<typeof row>[],
+      att: Record<string, unknown> = {
+        schema: SCHEMAS.mirror,
+        refUID: DATA_UID,
+        attester: ATTESTER,
+        revocationTime: 0n,
+      },
+    ) => {
+      let revoked: Hex | undefined
+      let reads = 0
+      const ns = makeMirrorsNs({
+        getDeployment: () => deployment,
+        publicClient: makeReadClient((fn) => {
+          reads++
+          if (fn === 'getAttestation') return att
+          if (fn === 'getReferencingBySchemaAndAttesterCount') return BigInt(rows.length)
+          if (fn === 'getDataMirrors') return rows
+          throw new Error(`unexpected ${fn}`)
+        }) as never,
+        submitContext: () => makeSubmitCtx().ctx,
+        attester: () => ATTESTER,
+        revoke: async (_schema, u) => {
+          revoked = u
+          return uid(0xfee)
+        },
+      })
+      return { ns, revoked: () => revoked, reads: () => reads }
+    }
+
+    it('REFUSES removing the only followed mirror, before anything is sent', async () => {
+      const t = setup([row(M1, IPFS), row(M2, PATH)])
+      const err = await t.ns.remove(M1).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(MirrorsNotFollowed)
+      expect((err as MirrorsNotFollowed).message).toMatch(/would leave .* no mirror on DATA/)
+      expect((err as MirrorsNotFollowed).message).toMatch(
+        /router or another reader may still serve/,
+      )
+      expect((err as MirrorsNotFollowed).mirrors.map((m) => m.uri)).toEqual([PATH])
+      expect(t.revoked()).toBeUndefined()
+    })
+
+    it('REFUSES removing the very last mirror', async () => {
+      const t = setup([row(M1, IPFS)])
+      await expect(t.ns.remove(M1)).rejects.toThrowError(/it is the only active mirror/)
+      expect(t.revoked()).toBeUndefined()
+    })
+
+    it('removes when another followed mirror remains', async () => {
+      const t = setup([row(M1, IPFS), row(M2, `web3://0x${'57'.repeat(20)}`)])
+      await t.ns.remove(M1)
+      expect(t.revoked()).toBe(M1)
+    })
+
+    it('always removes a mirror the SDK never followed, even with no followed mirror left', async () => {
+      // Removing it changes nothing a read can do: it was never followed.
+      const t = setup([row(M2, PATH)])
+      await t.ns.remove(M2)
+      expect(t.revoked()).toBe(M2)
+    })
+
+    it('allowUnfollowedMirrors revokes anyway, with no gate reads', async () => {
+      const t = setup([row(M1, IPFS)])
+      await t.ns.remove(M1, { allowUnfollowedMirrors: true })
+      expect(t.revoked()).toBe(M1)
+      expect(t.reads()).toBe(0)
+    })
+
+    it('leaves a non-MIRROR or already-revoked UID to the revoke (refuses only on evidence)', async () => {
+      const notMirror = setup([row(M1, IPFS)], {
+        schema: SCHEMAS.data,
+        refUID: DATA_UID,
+        attester: ATTESTER,
+      })
+      await notMirror.ns.remove(M1)
+      expect(notMirror.revoked()).toBe(M1)
+      const gone = setup([row(M1, IPFS)], {
+        schema: SCHEMAS.mirror,
+        refUID: DATA_UID,
+        attester: ATTESTER,
+        revocationTime: 5n,
+      })
+      await gone.ns.remove(M1)
+      expect(gone.revoked()).toBe(M1)
+    })
   })
 
   it('list pages by RAW count — a revoked hole never truncates the scan (r3740924418)', async () => {

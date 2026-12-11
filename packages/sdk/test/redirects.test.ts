@@ -787,6 +787,7 @@ function makeSubmitCtx(): {
       if (a.functionName === 'getAttestation') return { schema: SCHEMAS.anchor }
       if (a.functionName === 'getReferencingBySchemaAndAttesterCount') return 0n
       if (a.functionName === 'getReferencingBySchemaAndAttester') return []
+      if (a.functionName === 'getDataMirrors') return []
       throw new Error(`submit-ctx mock: unexpected ${a.functionName}`)
     },
     async waitForTransactionReceipt({ hash }: { hash: Hex }) {
@@ -803,6 +804,7 @@ function makeSubmitCtx(): {
       easAddress: EAS,
       indexerAddress: INDEXER,
       edgeResolverAddress: addr(0xed6e),
+      fileViewAddress: addr(0xf11e),
       chainId: 11155111,
       attester: ATTESTER,
       account: ATTESTER,
@@ -902,6 +904,19 @@ describe('makeRedirectsNs', () => {
           }
           if (a.functionName === 'getReferencingBySchemaAndAttester') {
             return (opts?.symlinkGate?.mirrors ?? 0n) > 0n ? [uid(0x3141)] : []
+          }
+          if (a.functionName === 'getDataMirrors') {
+            return (opts?.symlinkGate?.mirrors ?? 0n) > 0n
+              ? [
+                  {
+                    uid: uid(0x3141),
+                    transportDefinition: `0x${'2f'.repeat(32)}`,
+                    uri: 'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d',
+                    attester: ATTESTER,
+                    timestamp: 1n,
+                  },
+                ]
+              : []
           }
           throw new Error(`gate mock: unexpected ${a.functionName}`)
         },
@@ -1155,6 +1170,7 @@ describe('makeRedirectsNs', () => {
           if (a.functionName === 'getAttestation') return { schema: SCHEMAS.data }
           if (a.functionName === 'getReferencingBySchemaAndAttesterCount') return 0n
           if (a.functionName === 'getReferencingBySchemaAndAttester') return []
+          if (a.functionName === 'getDataMirrors') return []
           if (a.functionName === 'resolveAnchor') return uid(0) // no contentHash either
           throw new Error(`unexpected ${a.functionName}`)
         },

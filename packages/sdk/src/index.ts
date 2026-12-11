@@ -797,6 +797,7 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
       // AND a contentHash by the submitter).
       indexerAddress: dep.contracts.indexer,
       edgeResolverAddress: dep.contracts.edgeResolver,
+      fileViewAddress: dep.contracts.fileView,
       chainId: dep.chainId,
       attester,
       // Same fail-closed wrong-chain guard as `fs.write`, run before any standalone-verb

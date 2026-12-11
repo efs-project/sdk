@@ -615,6 +615,7 @@ export async function writeFileTier1(
     // for a future caller).
     indexerAddress: deployment.contracts.indexer,
     edgeResolverAddress: deployment.contracts.edgeResolver,
+    fileViewAddress: deployment.contracts.fileView,
     contentHash,
     chainId: deployment.chainId,
     attester,
