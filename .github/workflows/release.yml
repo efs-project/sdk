@@ -1,8 +1,8 @@
 name: Release
 
 on:
-  push:
-    branches: [main]
+  # Legacy v1 repo: the Version Packages pull request cannot open here (Actions may not create pull requests), so this runs by hand only, if ever needed.
+  workflow_dispatch:
 
 concurrency: release-${{ github.ref }}
 
