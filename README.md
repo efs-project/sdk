@@ -1,8 +1,10 @@
 # EFS SDK
 
+> **This is the earlier EFS SDK, from EFS v1.** For new apps, use [sdk-v2](https://github.com/efs-project/sdk-v2). This repository uses the same package names as sdk-v2 (`@efs/sdk`, `@efs/solidity`), so check which one you have. EFS v2 lives in [contracts-v2](https://github.com/efs-project/contracts-v2), [sdk-v2](https://github.com/efs-project/sdk-v2) and [client-v2](https://github.com/efs-project/client-v2); start at [github.com/efs-project](https://github.com/efs-project).
+
 The developer SDK for the **Ethereum File System (EFS)** — an on-chain filesystem built on [EAS](https://attest.org) attestations.
 
-> **Status: scaffold.** Repo structure, toolchain, and public API shapes are in place; implementations land next. How it works: [`docs/specs/overview.md`](./docs/specs/overview.md). Decisions: [`docs/adr/`](./docs/adr). (Cross-cutting design rationale lives in the EFS planning vault, internal.)
+> **Status:** the TypeScript SDK reads and writes the EFS v1 filesystem (files, folders, mirrors, folder listings and Overviews), and its only built-in deployment is EFS v1 on Sepolia. Neither package has been published to npm. How it works: [`docs/specs/overview.md`](./docs/specs/overview.md). Decisions: [`docs/adr/`](./docs/adr).
 
 ## Two packages, two audiences
 
