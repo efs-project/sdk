@@ -382,6 +382,17 @@ function makeSubmitCtx(): {
       }
       if (args.functionName === 'getReferencingBySchemaAndAttesterCount') return 1n
       if (args.functionName === 'getReferencingBySchemaAndAttester') return [uid(0x3141)]
+      // The gate reads DECODED rows (FileView), as the reader does (ADR-0025).
+      if (args.functionName === 'getDataMirrors')
+        return [
+          {
+            uid: uid(0x3141),
+            transportDefinition: `0x${'2f'.repeat(32)}`,
+            uri: 'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d',
+            attester: ATTESTER,
+            timestamp: 1n,
+          },
+        ]
       // The readability proof's contentHash lookup (key-anchor → binding).
       if (args.functionName === 'getActivePinTarget') {
         const [keyAnchor, who] = (args.args ?? []) as [Hex, Address]
@@ -412,6 +423,7 @@ function makeSubmitCtx(): {
       easAddress: EAS,
       indexerAddress: addr(0x1dc5),
       edgeResolverAddress: addr(0xed6e),
+      fileViewAddress: addr(0xf11e),
       chainId: 11155111,
       attester: ATTESTER,
       account: ATTESTER,
@@ -1421,6 +1433,8 @@ describe('makePinsNs', () => {
     mirrors?: bigint
     /** Physical offset of the ONE active MIRROR row (revoked slots keep theirs). */
     activeSlot?: number
+    /** The URI of the one active MIRROR row (default an ipfs:// the SDK follows). */
+    mirrorUri?: string
     /** The connected attester's contentHash on DATA (default a canonical hash;
      * `null` = no binding at all). */
     contentHash?: string | null
@@ -1467,8 +1481,42 @@ describe('makePinsNs', () => {
         }
         return (over?.mirrors ?? 1n) > 0n ? [uid(0x3141)] : []
       }
+      // Decoded rows over the same window (FileView.getDataMirrors(data, attester, start, len)).
+      if (fn === 'getDataMirrors') {
+        const row = {
+          ...{
+            uid: uid(0x3141),
+            transportDefinition: `0x${'2f'.repeat(32)}`,
+            uri: 'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d',
+            attester: ATTESTER,
+            timestamp: 1n,
+          },
+          uri: over?.mirrorUri ?? 'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d',
+        }
+        if (over?.activeSlot !== undefined) {
+          const start = Number(args[2] as bigint)
+          const len = Number(args[3] as bigint)
+          return over.activeSlot >= start && over.activeSlot < start + len ? [row] : []
+        }
+        return (over?.mirrors ?? 1n) > 0n ? [row] : []
+      }
       return uid(0)
     })
+
+  it('place REFUSES a DATA whose only mirror the SDK never follows (ADR-0025)', async () => {
+    const { ctx, calls } = makeSubmitCtx()
+    const pins = makePinsNs({
+      getDeployment: () => deployment,
+      publicClient: gateClient({ mirrorUri: `web3://0x${'57'.repeat(20)}/logo.png` }) as never,
+      submitContext: () => ctx,
+      attester: () => ATTESTER,
+      revoke: async () => uid(0),
+    })
+    await expect(pins.place(ANCHOR, DATA)).rejects.toThrowError(
+      /no active mirror authored by .* that the SDK's reads follow/i,
+    )
+    expect(calls).toHaveLength(0)
+  })
 
   it('place emits the placement PIN and submits (one signature)', async () => {
     const { ctx, calls } = makeSubmitCtx()

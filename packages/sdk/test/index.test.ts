@@ -324,6 +324,33 @@ describe('namespaced client (Decision F)', () => {
     expect((err as { code?: string }).code).toBe('WrongChain')
   })
 
+  it('fs.write and setOverview refuse unfollowed mirrors before ANY RPC, the chain probe included (ADR-0025)', async () => {
+    let requests = 0
+    const counting = (chainId: number) => {
+      const inner = createMockProvider({ chainId })
+      return custom({
+        request: async (args: { method: string; params?: unknown }) => {
+          requests++
+          return inner.request(args as never)
+        },
+      })
+    }
+    const pub = createPublicClient({ chain: sepolia, transport: counting(11_155_111) })
+    const wal = createWalletClient({
+      chain: sepolia,
+      account: addr(7),
+      transport: counting(11_155_111),
+    }) as WalletClient
+    const efs = createEfsClient({ publicClient: pub, walletClient: wal })
+    const mirrors = ['magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a']
+    requests = 0
+    const w = await efs.fs.write('/x', new Uint8Array([1]), { mirrors }).catch((e) => e)
+    expect((w as { code?: string }).code).toBe('MirrorsNotFollowed')
+    const o = await efs.fs.setOverview('/docs', '# hi', { mirrors }).catch((e) => e)
+    expect((o as { code?: string }).code).toBe('MirrorsNotFollowed')
+    expect(requests).toBe(0)
+  })
+
   it('efs.eas.getAttestation / efs.decode(uid) guard a drifted public chain', async () => {
     // getAttestation (and decode(uid), which uses it) reads at the construction-chain EAS
     // address; on a drifted provider it must fail closed rather than hit the old address on

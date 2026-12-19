@@ -787,6 +787,7 @@ function makeSubmitCtx(): {
       if (a.functionName === 'getAttestation') return { schema: SCHEMAS.anchor }
       if (a.functionName === 'getReferencingBySchemaAndAttesterCount') return 0n
       if (a.functionName === 'getReferencingBySchemaAndAttester') return []
+      if (a.functionName === 'getDataMirrors') return []
       throw new Error(`submit-ctx mock: unexpected ${a.functionName}`)
     },
     async waitForTransactionReceipt({ hash }: { hash: Hex }) {
@@ -803,6 +804,7 @@ function makeSubmitCtx(): {
       easAddress: EAS,
       indexerAddress: INDEXER,
       edgeResolverAddress: addr(0xed6e),
+      fileViewAddress: addr(0xf11e),
       chainId: 11155111,
       attester: ATTESTER,
       account: ATTESTER,
@@ -830,6 +832,8 @@ describe('makeRedirectsNs', () => {
       symlinkGate?: {
         targetSchema?: Hex
         mirrors?: bigint
+        /** The URI of the author's one mirror row (default an ipfs:// the SDK follows). */
+        mirrorUri?: string
         contentHash?: string | null
         /** The target DATA's author (default: none reported) and their own claim. */
         author?: Address
@@ -902,6 +906,21 @@ describe('makeRedirectsNs', () => {
           }
           if (a.functionName === 'getReferencingBySchemaAndAttester') {
             return (opts?.symlinkGate?.mirrors ?? 0n) > 0n ? [uid(0x3141)] : []
+          }
+          if (a.functionName === 'getDataMirrors') {
+            return (opts?.symlinkGate?.mirrors ?? 0n) > 0n
+              ? [
+                  {
+                    uid: uid(0x3141),
+                    transportDefinition: `0x${'2f'.repeat(32)}`,
+                    uri:
+                      opts?.symlinkGate?.mirrorUri ??
+                      'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d',
+                    attester: ATTESTER,
+                    timestamp: 1n,
+                  },
+                ]
+              : []
           }
           throw new Error(`gate mock: unexpected ${a.functionName}`)
         },
@@ -1061,6 +1080,21 @@ describe('makeRedirectsNs', () => {
     expect(indexerCalls).toHaveLength(0) // nothing indexed
   })
 
+  it('a symlink at a DATA whose author mirror the SDK never follows refuses (ADR-0026)', async () => {
+    const { ctx, calls } = makeSubmitCtx()
+    const { ns } = harness(makeChain({}), ctx, {
+      symlinkGate: {
+        targetSchema: SCHEMAS.data,
+        mirrors: 1n,
+        mirrorUri: `web3://0x${'57'.repeat(20)}/logo.png`,
+      },
+    })
+    const err = await ns.set(FROM, TO, { kind: 'symlink' }).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/that the SDK's reads follow/)
+    expect(calls).toHaveLength(0)
+  })
+
   it('a symlink at a DATA the author mirrors but has NO contentHash on refuses — default reads would throw MissingContentHash', async () => {
     // The old gate checked only the mirror (and its error told the caller to add
     // just that). resolvedBy is the symlink author, so the strict reads look up
@@ -1155,6 +1189,7 @@ describe('makeRedirectsNs', () => {
           if (a.functionName === 'getAttestation') return { schema: SCHEMAS.data }
           if (a.functionName === 'getReferencingBySchemaAndAttesterCount') return 0n
           if (a.functionName === 'getReferencingBySchemaAndAttester') return []
+          if (a.functionName === 'getDataMirrors') return []
           if (a.functionName === 'resolveAnchor') return uid(0) // no contentHash either
           throw new Error(`unexpected ${a.functionName}`)
         },

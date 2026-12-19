@@ -42,6 +42,7 @@ import {
   StaleTrust,
 } from '../src/errors.js'
 import { lens } from '../src/lenses/resolve.js'
+import { AllMirrorsFailedError } from '../src/mirror/fetch.js'
 import { attestationsFor } from '../src/reads/attestations.js'
 import type { ReadContext } from '../src/reads/context.js'
 import { InvalidDirectoryQuery } from '../src/reads/directory.js'
@@ -285,8 +286,8 @@ function makeCtx(opts: {
           // window; this simple mock holds at most one active record per slot.
           const [source, schema, attester, start] = args.args as [Hex, Hex, Address, bigint]
           if (start > 0n) return []
-          // MIRROR schema → the write-side readability scan (hasActiveMirror):
-          // the named attester's mirror UIDs (same rows getDataMirrors serves).
+          // MIRROR schema → the named attester's mirror UIDs (same rows getDataMirrors
+          // serves); the write-side gate now reads getDataMirrors (hasFollowedMirror).
           if (schema === SCHEMAS.mirror) {
             return mirrors
               .filter((m) => m.attester.toLowerCase() === (attester as string).toLowerCase())
@@ -1015,6 +1016,55 @@ describe('read + read(ref)', () => {
   it('EfsFile.mirrorUsed reports the winning mirror URI (source provenance)', async () => {
     const file = await read(ctxWithMirror(GOOD_HASH), '/docs/readme.md', { lens: LENS })
     expect(file.mirrorUsed).toBe(dataUri)
+  })
+
+  it("a web3:// mirror is classified against the deployment's chain (contracts#74 parity)", async () => {
+    // fetchRef hands its web3:// reader the deployment's chain (31337 here). A mirror naming
+    // another chain is skipped with no RPC; one naming this chain is read (its chunkCount
+    // call reaches the mock, which refuses it, so the data: mirror still serves).
+    const STORE = '0x00000000000000000000000000000000000057a1'
+    for (const [web3, readsStore] of [
+      [`web3://${STORE}:1`, false],
+      [`web3://${STORE}:31337`, true],
+    ] as const) {
+      const calls: { fn: string; args: readonly unknown[] }[] = []
+      const hashAnchor = uid(0x4a54)
+      const hashProp = uid(0x4a51)
+      const ctx = makeCtx({
+        edges: README_EDGES,
+        files: [fileItem({})],
+        placementPins: README_PLACEMENT,
+        keyAnchors: { [`${DATA_UID}|contentHash`]: hashAnchor },
+        pinTargets: { [`${hashAnchor}|${LENS.toLowerCase()}`]: hashProp },
+        attestations: { [hashProp]: propertyData(GOOD_HASH) },
+        mirrors: [
+          { uri: web3, attester: LENS },
+          { uri: dataUri, attester: LENS },
+        ],
+        calls,
+      })
+      // The web3:// reader is wired only when the client can read bytecode.
+      ;(ctx.publicClient as { getCode?: unknown }).getCode = async () => {
+        calls.push({ fn: 'getCode', args: [] })
+        return undefined
+      }
+      const file = await read(ctx, '/docs/readme.md', { lens: LENS })
+      expect(file.mirrorUsed, web3).toBe(dataUri)
+      // A skipped mirror is listed on the result with its reason; a read that was tried and
+      // failed (the :31337 store, refused by the mock) is not.
+      if (readsStore) expect(file.skippedMirrors, web3).toBeUndefined()
+      else {
+        expect(
+          file.skippedMirrors?.map((m) => m.uri),
+          web3,
+        ).toEqual([web3])
+        expect(file.skippedMirrors?.[0]?.reason, web3).toMatch(/names another chain than 31337/)
+      }
+      expect(
+        calls.some((c) => c.fn === 'chunkCount' || c.fn === 'getCode'),
+        web3,
+      ).toBe(readsStore)
+    }
   })
 
   it('reports no-claim when verify:false (no contentHash lookup)', async () => {
@@ -1957,7 +2007,7 @@ describe('readabilityGap agrees with the default strict reads (symlink → DATA)
   const HASH_PROP = uid(0x3001)
   const bytes = new TextEncoder().encode('hello')
   const uri = `data:text/plain;base64,${Buffer.from(bytes).toString('base64')}`
-  const world = (hash: 'none' | 'good' | 'malformed') =>
+  const world = (hash: 'none' | 'good' | 'malformed', mirrorUri = uri) =>
     makeCtx({
       edges: { [`${ROOT}|docs`]: DOCS_ANCHOR },
       keyAnchors: {
@@ -1969,7 +2019,7 @@ describe('readabilityGap agrees with the default strict reads (symlink → DATA)
       },
       nodes: { [D]: SCHEMAS.data },
       // LENS added a mirror on D (what the old gate's error told the author to do).
-      mirrors: [{ uri, attester: LENS }],
+      mirrors: [{ uri: mirrorUri, attester: LENS }],
       pinTargets: { [`${HASH_KEY}|${LENS.toLowerCase()}`]: HASH_PROP },
       attestations: {
         [HASH_PROP]: propertyData(hash === 'good' ? hashContent(bytes) : 'not-a-hash'),
@@ -1992,6 +2042,18 @@ describe('readabilityGap agrees with the default strict reads (symlink → DATA)
     const ctx = world('malformed')
     expect(await gapOf(ctx)).toBe('malformed-contentHash')
     await expect(readText(ctx, '/docs/readme.md', opts)).rejects.toBeInstanceOf(MalformedClaim)
+  })
+
+  it('only an unfollowed mirror (+ a good hash): the gate refuses (mirror) — and the read fails every mirror (ADR-0026)', async () => {
+    // A web3:// path mirror (ADR-0023) and a custom scheme: active rows the reader skips.
+    for (const unfollowed of [`web3://0x${'57'.repeat(20)}/logo.png`, 'myproto://x']) {
+      const ctx = world('good', unfollowed)
+      expect(await gapOf(ctx), unfollowed).toBe('mirror')
+      const err = await readText(ctx, '/docs/readme.md', opts).catch((e: unknown) => e)
+      expect(err, unfollowed).toBeInstanceOf(Error)
+      const all = err instanceof AllMirrorsFailedError ? err : (err as { cause?: unknown }).cause
+      expect(all, unfollowed).toBeInstanceOf(AllMirrorsFailedError)
+    }
   })
 
   it('mirror + contentHash by the author: the gate passes — and readText succeeds', async () => {

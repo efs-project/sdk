@@ -91,6 +91,7 @@ export {
   type MirrorsNs,
   type MirrorsNsDeps,
   type MirrorAddOptions,
+  type MirrorRemoveOptions,
   type MirrorListOptions,
   type MirrorRecord,
 } from './mirrors.js'

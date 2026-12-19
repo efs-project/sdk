@@ -30,7 +30,7 @@ import { EfsError } from '../errors.js'
 import { ParentNotFoundError } from '../reads/resolve.js'
 import { OVERVIEW_NAME } from '../types.js'
 import type { WriteOptions, WriteReceipt } from '../types.js'
-import { type FileWriteContext, writeFileTier1 } from './file.js'
+import { type FileWriteContext, preflightCallerMirrors, writeFileTier1 } from './file.js'
 
 /** `bytes32(0)` — the indexer's "no such anchor" sentinel. */
 const ZERO_UID = '0x0000000000000000000000000000000000000000000000000000000000000000' as Hex
@@ -79,6 +79,10 @@ export async function setOverview(
   // definition, and `writeFileTier1` only re-asserts AFTER this value is already baked in.
   // A drifted public provider could otherwise resolve a non-canonical `system` anchor (so
   // SAFETY_EXCLUDES won't hide the README) or fail after earlier work. Fail closed first.
+  // ADR-0025: refuse caller mirrors the SDK could never read back BEFORE any read, so
+  // a missing /tags/system or a node failure cannot mask it (pure; `writeFileTier1`
+  // runs the same check again).
+  if (opts?.mirrors !== undefined) preflightCallerMirrors(ctx.deployment.chainId, opts)
   await ctx.assertChain?.()
   // The client wires `resolveAnchorPath` to the path walk, which THROWS
   // `ParentNotFoundError` for a missing segment rather than returning the zero UID.

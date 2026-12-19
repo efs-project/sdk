@@ -128,7 +128,12 @@ import {
   toCapabilities,
 } from './writes/detect.js'
 import type { EdgeSubmitContext } from './writes/edge-submit.js'
-import { type FileWriteContext, assertContentBytes, writeFileTier1 } from './writes/file.js'
+import {
+  type FileWriteContext,
+  assertContentBytes,
+  preflightCallerMirrors,
+  writeFileTier1,
+} from './writes/file.js'
 import { type ListsWriteNs, makeListsWriteNs } from './writes/lists.js'
 import { type MirrorsNs, makeMirrorsNs } from './writes/mirrors.js'
 import { setOverview as setOverviewWrite } from './writes/overview.js'
@@ -240,7 +245,10 @@ export type EfsFsRead = {
    * + trust-relative `verification` + `hashAuthor`. Throws `FileNotFoundError` when a
    * PATH resolves to nothing — including a REVOKED placement (lens-scoped views are
    * active-only, so revocation reads as absence). Generic
-   * over `expand`: `expand:['attestations']` makes `.attestations` non-optional. */
+   * over `expand`: `expand:['attestations']` makes `.attestations` non-optional.
+   * SDK limit: a `web3://` mirror naming a path, a query or another chain is not followed
+   * (the router redirects to one); it is listed in `skippedMirrors` with its reason, and the
+   * read moves on to the next mirror (ADR-0023). */
   read<const E extends readonly ExpandToken[] = []>(
     pathOrRef: string | DataRef,
     opts?: ReadOpts<E> & FetchOptions,
@@ -789,6 +797,7 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
       // AND a contentHash by the submitter).
       indexerAddress: dep.contracts.indexer,
       edgeResolverAddress: dep.contracts.edgeResolver,
+      fileViewAddress: dep.contracts.fileView,
       chainId: dep.chainId,
       attester,
       // Same fail-closed wrong-chain guard as `fs.write`, run before any standalone-verb
@@ -999,6 +1008,9 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
         requireWallet()
         // requireWallet() guarantees `walletClient` is defined here.
         const wallet = walletClient as WalletClient
+        // Refuse mirrors the SDK could never read back BEFORE any RPC, the chain probe
+        // included (ADR-0025). Pure: the URIs and the deployment's chain id only.
+        preflightCallerMirrors(getDeployment().chainId, opts)
         // Fail closed BEFORE any tx if the wallet OR the public client (parent/transport
         // reads + receipt wait) is on a different chain than the deployment.
         await assertWriteChain(wallet, publicClient, getDeployment().chainId)
@@ -1057,6 +1069,8 @@ export function createEfsV1Client(config: EfsClientConfig): EfsClient {
         requireWallet()
         const wallet = walletClient as WalletClient
         const dep = getDeployment()
+        // Unreadable mirrors refuse before any RPC, the chain probe included (ADR-0025).
+        if (opts?.mirrors !== undefined) preflightCallerMirrors(dep.chainId, opts)
         // Fail closed if the wallet OR the public client is on a different chain.
         await assertWriteChain(wallet, publicClient, dep.chainId)
         // ONE guarded planning client for the whole overview write — the ctx
@@ -1482,6 +1496,7 @@ export type {
   EfsList,
   ReadResult,
   EfsFile,
+  SkippedMirror,
   FileInfo,
   Attestation,
   SchemaRecord,

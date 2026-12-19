@@ -4,6 +4,7 @@ import type { EfsSchemaUIDs } from '../src/chain/deployments.js'
 import { hashContent } from '../src/content/hash.js'
 import { SchemaEncoder } from '../src/eas/schema-encoder.js'
 import { EFS_SCHEMA_FIELDS } from '../src/eas/schemas.js'
+import { MirrorsNotFollowed } from '../src/errors.js'
 import {
   type PlannedAttestation,
   REF,
@@ -630,16 +631,20 @@ describe('byte-plan builder preflight (reviews r3741586928 / r3741586938)', () =
   })
 
   it('ACCEPTS an unknown/custom scheme untouched (the ADR-0056 escape hatch)', () => {
-    const g = buildFileWriteGraph({
-      ...good,
-      mirrors: [
-        {
-          uri: 'ftps://legacy.example/file',
-          transportDefinition: baseInput.mirrors[0]!.transportDefinition,
-        },
-      ],
-    })
-    expect(g.attestations.some((a) => a.kind === 'MIRROR')).toBe(true)
+    // The preflight never rejects the scheme itself. Since ADR-0025 a plan whose ONLY
+    // mirror is one no SDK read can fetch needs the explicit opt-in; beside a mirror
+    // the SDK follows, a custom scheme rides along as before.
+    const custom = {
+      uri: 'ftps://legacy.example/file',
+      transportDefinition: baseInput.mirrors[0]!.transportDefinition,
+    }
+    const alone = buildFileWriteGraph({ ...good, mirrors: [custom], allowUnfollowedMirrors: true })
+    expect(alone.attestations.some((a) => a.kind === 'MIRROR')).toBe(true)
+    const beside = buildFileWriteGraph({ ...good, mirrors: [custom, baseInput.mirrors[0]!] })
+    expect(beside.attestations.filter((a) => a.kind === 'MIRROR')).toHaveLength(2)
+    expect(() => buildFileWriteGraph({ ...good, mirrors: [custom] })).toThrowError(
+      /follow none of this write's mirrors/,
+    )
   })
 
   it('REJECTS a structurally invalid IPFS CID at write time (r3742105028)', () => {
@@ -930,5 +935,47 @@ describe('folder-visibility TAGs (overview.md step 7; specs/02 §4a; ADR-0038/00
     const targets = tags.map((t) => (isSymbolicRef(t.refUID) ? t.refUID.ref : t.refUID))
     expect(targets).not.toContain(REF.FILE_ANCHOR)
     expect(targets).toEqual([EX1])
+  })
+})
+
+describe('byte-plan builder: mirrors the SDK would not read back (ADR-0023)', () => {
+  const bytes = new Uint8Array([1, 2, 3])
+  const good = { ...baseInput, content: { kind: 'bytes' as const, bytes } }
+  const STORE = '0x00000000000000000000000000000000000057a1'
+  const m = (uri: string) => ({ uri, transportDefinition: TRANSPORT })
+
+  it('REFUSES a plan whose only mirror is a path mirror', () => {
+    expect(() =>
+      buildFileWriteGraph({ ...good, chainId: 31337, mirrors: [m(`web3://${STORE}/logo.png`)] }),
+    ).toThrowError(MirrorsNotFollowed)
+  })
+
+  it('builds when one mirror is followed', () => {
+    const plan = buildFileWriteGraph({
+      ...good,
+      chainId: 31337,
+      mirrors: [m(`web3://${STORE}/logo.png`), baseInput.mirrors[0]!],
+    })
+    expect(plan.attestations.length).toBeGreaterThan(0)
+  })
+
+  it('without chainId, a chain suffix counts as another chain, as in the reader', () => {
+    expect(() =>
+      buildFileWriteGraph({ ...good, mirrors: [m(`web3://${STORE}:31337`)] }),
+    ).toThrowError(MirrorsNotFollowed)
+    expect(() =>
+      buildFileWriteGraph({ ...good, chainId: 31337, mirrors: [m(`web3://${STORE}:31337`)] }),
+    ).not.toThrow()
+  })
+
+  it('allowUnfollowedMirrors builds the plan anyway', () => {
+    expect(() =>
+      buildFileWriteGraph({
+        ...good,
+        chainId: 31337,
+        allowUnfollowedMirrors: true,
+        mirrors: [m(`web3://${STORE}/logo.png`)],
+      }),
+    ).not.toThrow()
   })
 })

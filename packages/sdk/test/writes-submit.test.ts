@@ -150,6 +150,8 @@ interface MockChainOptions {
   hardlinkSchema?: Hex
   /** Override the submitter's mirror count on the hardlink target (default 1n). */
   hardlinkMirrorCount?: bigint
+  /** The URI of the submitter's one mirror row on the hardlink target. */
+  hardlinkMirrorUri?: string
   /** The submitter's `contentHash` value on the hardlink target (default the
    * canonical hash; `null` = no binding at all). */
   hardlinkContentHash?: string | null
@@ -342,6 +344,21 @@ function makeMockChain(opts: MockChainOptions = {}) {
       if (args.functionName === 'getReferencingBySchemaAndAttester') {
         return (opts.hardlinkMirrorCount ?? 1n) > 0n ? [uid(0x3141)] : []
       }
+      // The gate reads DECODED rows (FileView), as the reader does (ADR-0025).
+      if (args.functionName === 'getDataMirrors') {
+        return (opts.hardlinkMirrorCount ?? 1n) > 0n
+          ? [
+              {
+                uid: uid(0x3141),
+                transportDefinition: `0x${'2f'.repeat(32)}`,
+                uri:
+                  opts.hardlinkMirrorUri ?? 'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d',
+                attester: ACCOUNT,
+                timestamp: 1n,
+              },
+            ]
+          : []
+      }
       // The readability proof's contentHash lookup on the hardlink target:
       // key-anchor → the submitter's active binding → the PROPERTY.
       if (args.functionName === 'getActivePinTarget') {
@@ -385,6 +402,8 @@ function makeMockChain(opts: MockChainOptions = {}) {
     easAddress: EAS,
     indexerAddress: '0x0000000000000000000000000000000000001dc5' as Address,
     edgeResolverAddress: '0x000000000000000000000000000000000000ed6e' as Address,
+    fileViewAddress: '0x000000000000000000000000000000000000f11e' as Address,
+    chainId: 31337,
     account: ACCOUNT,
   }
   return {
@@ -721,6 +740,18 @@ describe('submitWriteTier1 — hardlink plan', () => {
     expect(sent).toHaveLength(0)
   })
 
+  it('REFUSES a hardlink whose only mirror the SDK never follows (ADR-0026)', async () => {
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    const { ctx, sent } = makeMockChain({ hardlinkMirrorUri: 'myproto://elsewhere' })
+    const err = await submitWriteTier1(plan, ctx).catch((e) => e)
+    expect((err as { code?: string }).code).toBe('InvalidArgument')
+    expect(String((err as Error).message)).toMatch(/that the SDK's reads follow/)
+    expect(sent).toHaveLength(0)
+  })
+
   it('REFUSES a self-authored DATA with NO active mirror — unreadable placement (r3741235144)', async () => {
     // A bare DATA minted via the raw EAS verbs passes authorship + schema, but
     // the hardlink builder emits no retrieval metadata — the placement would
@@ -805,6 +836,21 @@ describe('submitWriteTier1 — hardlink plan', () => {
     expect((err as { code?: string }).code).toBe('InvalidArgument')
     expect(String((err as Error).message)).toMatch(/indexerAddress/)
     expect(sent).toHaveLength(0)
+  })
+
+  it('FAILS CLOSED on a hardlink submission without ctx.fileViewAddress or ctx.chainId (ADR-0025)', async () => {
+    const plan = buildFileWriteGraph({
+      ...hardlinkBase,
+      content: { kind: 'hardlink', dataUID: EXISTING_DATA },
+    })
+    for (const missing of ['fileViewAddress', 'chainId'] as const) {
+      const { ctx, sent } = makeMockChain()
+      const bare = { ...ctx, [missing]: undefined } as SubmitContext
+      const err = await submitWriteTier1(plan, bare).catch((e) => e)
+      expect((err as { code?: string }).code, missing).toBe('InvalidArgument')
+      expect(String((err as Error).message)).toMatch(new RegExp(missing))
+      expect(sent).toHaveLength(0)
+    }
   })
 
   it('REFUSES a reused concrete anchor that is NOT an ANCHOR (r3741288472)', async () => {

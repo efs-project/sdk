@@ -35,6 +35,7 @@ import {
   uriScheme,
   validateSwarmGateways,
 } from './transport.js'
+import { Web3MirrorSkippedError, web3MirrorSkip } from './web3.js'
 
 /** True when a response URL is present and on another origin than the request
  * (an unparseable one counts as crossed). Absent or empty means unknown (test
@@ -105,6 +106,10 @@ export type AttemptError = {
   url?: string
   scheme: TransportName
   reason: string
+  /** Set when the mirror was deliberately not read rather than tried and failed: a
+   * `web3://` mirror naming a path, a query or another chain ({@link Web3MirrorSkippedError}).
+   * The reason says why. Never set for a content-hash mismatch. */
+  skipped?: true
 }
 
 /** The result of a successful {@link fetchVerified}. */
@@ -531,7 +536,17 @@ export async function fetchVerified(
         if (settled) return settled
         continue
       } catch (err) {
-        attempts.push({ uri: safeUri, scheme: resolved.scheme, reason: errMsg(err) })
+        attempts.push({
+          uri: safeUri,
+          scheme: resolved.scheme,
+          reason: errMsg(err),
+          // By name too: a custom web3Reader built on another copy of the SDK throws an
+          // error that is not an instance of this copy's class.
+          ...(err instanceof Web3MirrorSkippedError ||
+          (err as { name?: unknown } | null)?.name === 'Web3MirrorSkippedError'
+            ? { skipped: true as const }
+            : {}),
+        })
         continue
       } finally {
         clearTimeout(timer)
@@ -661,6 +676,57 @@ function elideBasePath(reason: string, url: URL, label: string, base: string): s
   }
   for (const form of forms.sort((a, b) => b.length - a.length)) out = out.split(form).join('/…')
   return out
+}
+
+/**
+ * The reader's own answer to "can `fs.read` ever follow this mirror?", for the write
+ * check (ADR-0025). Returns the reason a read would fail it on EVERY attempt, or
+ * `undefined` when some read could follow it. Built from the same steps
+ * {@link fetchVerified} takes per mirror, with the read options at their most
+ * permissive (a read's options are not known at write time):
+ *
+ * - `web3://`: {@link web3MirrorSkip} (ADR-0023: a path, a query or another chain).
+ * - {@link resolveTransport} with `allowInsecureHttp`: an unknown scheme, or a
+ *   malformed locator, throws there on every read.
+ * - Inline `data:` is followed. `bzz://` is followed when the read names a Swarm
+ *   gateway, so it counts as followed.
+ * - Otherwise {@link transportCandidates} with default gateways: none (today
+ *   `magnet:`) means no read can fetch it.
+ *
+ * Pure: no RPC, no fetch.
+ *
+ * @throws {RangeError} when `chainId` is not a non-negative safe integer.
+ */
+export function mirrorNotFollowedReason(
+  uri: string,
+  chainId: number | undefined,
+): string | undefined {
+  const safe = summarizeUri(uri).slice(0, 64)
+  if (uriScheme(uri) === 'web3') {
+    try {
+      return web3MirrorSkip(uri, chainId)?.message
+    } catch (err) {
+      if (err instanceof RangeError) throw err
+      return `${safe}: ${errMsg(err)}`
+    }
+  }
+  let resolved: ResolvedTransport
+  try {
+    resolved = resolveTransport(uri, { allowInsecureHttp: true })
+  } catch (err) {
+    return errMsg(err) // UnsupportedUriError names the (summarized) URI itself
+  }
+  if (resolved.inline || resolved.scheme === TRANSPORT.bzz) return undefined
+  let candidates: GatewayCandidate[]
+  try {
+    candidates = transportCandidates(resolved)
+  } catch (err) {
+    return `${safe}: ${errMsg(err)}`
+  }
+  if (candidates.length === 0) {
+    return `${safe}: transport "${resolved.scheme}" has no HTTP resolution path`
+  }
+  return undefined
 }
 
 function errMsg(err: unknown): string {

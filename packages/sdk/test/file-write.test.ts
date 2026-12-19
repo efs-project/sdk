@@ -29,6 +29,7 @@ import { describe, expect, it } from 'vitest'
 import type { EfsDeployment } from '../src/chain/deployments.js'
 import { hashContent } from '../src/content/hash.js'
 import { attestedEventAbi } from '../src/eas/abi.js'
+import { MirrorsNotFollowed } from '../src/errors.js'
 import { ParentNotFoundError } from '../src/reads/resolve.js'
 import { type FileWriteContext, writeFileTier1 } from '../src/writes/file.js'
 
@@ -591,6 +592,130 @@ describe('writeFileTier1 — caller-supplied mirrors', () => {
       'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d',
     ])
     expect(decoded).toContainEqual([ARWEAVE, 'ar://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'])
+  })
+})
+
+describe('writeFileTier1 — mirrors the SDK would not read back (ADR-0023)', () => {
+  // A path mirror on the store's own address (EFSRouter.test.ts "path mirror"): the
+  // router redirects it, and the SDK's reads never follow it.
+  const STORE = '0x00000000000000000000000000000000000057a1'
+  const PATH_MIRROR = `web3://${STORE}/logo.png`
+  const OTHER_CHAIN = `web3://${STORE}:1`
+  const IPFS = 'ipfs://QmZ1NBGCY8gyX929hs2JWv1QTUjV4wLK4eS77ddhBVoy3d'
+
+  it('REFUSES a write whose only mirror is a path mirror, before anything is sent', async () => {
+    const { ctx, sent, deploys } = makeCtx()
+    const err = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+      mirrors: [PATH_MIRROR],
+    }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(MirrorsNotFollowed)
+    const refusal = err as MirrorsNotFollowed
+    expect(refusal.code).toBe('MirrorsNotFollowed')
+    expect(refusal.mirrors).toHaveLength(1)
+    expect(refusal.mirrors[0]?.uri).toBe(PATH_MIRROR)
+    expect(refusal.mirrors[0]?.reason).toMatch(/names a path or query/)
+    expect(refusal.message).toContain('names a path or query') // the details name each mirror
+    expect(sent).toHaveLength(0)
+    expect(deploys).toHaveLength(0)
+  })
+
+  it('REFUSES path + other-chain mirrors together, naming each with its reason', async () => {
+    const { ctx, sent } = makeCtx()
+    const err = (await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+      mirrors: [PATH_MIRROR, OTHER_CHAIN],
+    }).catch((e: unknown) => e)) as MirrorsNotFollowed
+    expect(err).toBeInstanceOf(MirrorsNotFollowed)
+    expect(err.mirrors.map((m) => m.uri)).toEqual([PATH_MIRROR, OTHER_CHAIN])
+    expect(err.mirrors[1]?.reason).toMatch(/names another chain than 31337/)
+    expect(sent).toHaveLength(0)
+  })
+
+  it('SENDS when a second mirror is one the SDK follows, and lists the unfollowed one', async () => {
+    const { ctx, sent } = makeCtx()
+    const receipt = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+      mirrors: [PATH_MIRROR, IPFS],
+    })
+    expect(sent.length).toBeGreaterThan(0)
+    expect(receipt.unfollowedMirrors).toEqual([
+      { uri: PATH_MIRROR, reason: expect.stringMatching(/names a path or query/) },
+    ])
+    expect(receipt.sdkCannotReadBack).toBeUndefined()
+  })
+
+  it('a same-chain web3:// mirror with this chain id is followed (no refusal, no note)', async () => {
+    const { ctx } = makeCtx()
+    const receipt = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+      mirrors: [`web3://${STORE}:31337`],
+    })
+    expect(receipt.unfollowedMirrors).toBeUndefined()
+    expect(receipt.sdkCannotReadBack).toBeUndefined()
+  })
+
+  it('allowUnfollowedMirrors sends anyway, and the receipt says the SDK cannot read it back', async () => {
+    const { ctx, sent } = makeCtx()
+    const receipt = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+      mirrors: [PATH_MIRROR],
+      allowUnfollowedMirrors: true,
+    })
+    expect(sent.length).toBeGreaterThan(0)
+    expect(receipt.sdkCannotReadBack).toBe(true)
+    expect(receipt.unfollowedMirrors?.map((m) => m.uri)).toEqual([PATH_MIRROR])
+  })
+
+  it('REFUSES magnet-only and custom-scheme-only writes: no SDK read can fetch them', async () => {
+    for (const uri of [`magnet:?xt=urn:btih:${'c'.repeat(40)}`, 'myproto://anything']) {
+      const { ctx, sent } = makeCtx({ transports: {} })
+      const err = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+        mirrors: [uri],
+        transportDefinition: uid(0x999),
+      }).catch((e: unknown) => e)
+      expect(err, uri).toBeInstanceOf(MirrorsNotFollowed)
+      expect(sent).toHaveLength(0)
+    }
+  })
+
+  it('refuses BEFORE any RPC: no chain check, no planning read, no transport lookup', async () => {
+    const { ctx } = makeCtx()
+    let rpc = 0
+    const counting = {
+      ...ctx,
+      assertChain: async () => {
+        rpc++
+      },
+      publicClient: new Proxy(ctx.publicClient, {
+        get(target, prop, recv) {
+          const v = Reflect.get(target, prop, recv)
+          return typeof v === 'function'
+            ? (...a: unknown[]) => {
+                rpc++
+                return (v as (...x: unknown[]) => unknown).apply(target, a)
+              }
+            : v
+        },
+      }),
+    }
+    const err = await writeFileTier1('/docs/readme.md', CONTENT, counting, {
+      mirrors: [PATH_MIRROR],
+    }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(MirrorsNotFollowed)
+    expect(rpc).toBe(0)
+  })
+
+  it('allowUnfollowedMirrors with a mixed set: sent, the unfollowed one listed, still readable', async () => {
+    const { ctx } = makeCtx()
+    const receipt = await writeFileTier1('/docs/readme.md', CONTENT, ctx, {
+      mirrors: [OTHER_CHAIN, IPFS],
+      allowUnfollowedMirrors: true,
+    })
+    expect(receipt.unfollowedMirrors?.map((m) => m.uri)).toEqual([OTHER_CHAIN])
+    expect(receipt.sdkCannotReadBack).toBeUndefined()
+  })
+
+  it('the default on-chain store is always followed (no note on the receipt)', async () => {
+    const { ctx } = makeCtx()
+    const receipt = await writeFileTier1('/docs/readme.md', CONTENT, ctx)
+    expect(receipt.unfollowedMirrors).toBeUndefined()
+    expect(receipt.sdkCannotReadBack).toBeUndefined()
   })
 })
 

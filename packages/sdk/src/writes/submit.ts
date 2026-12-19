@@ -167,6 +167,15 @@ export interface SubmitContext {
    * reads throw `MissingContentHash` without one). Absent ⇒ those plans fail
    * CLOSED. Byte-write plans never touch it. */
   readonly edgeResolverAddress?: Address
+  /** The FileView address — REQUIRED alongside {@link indexerAddress} for HARDLINK
+   * and SYMLINK→DATA plans: the readability proof reads the submitter's decoded
+   * mirror rows through it (as the reader does) to check one is a mirror the SDK
+   * follows (ADR-0025). Absent ⇒ those plans fail CLOSED. */
+  readonly fileViewAddress?: Address
+  /** The deployment's chain id — REQUIRED for HARDLINK and SYMLINK→DATA plans: the
+   * readability proof classifies `web3://` mirrors against it, as the reader does
+   * (ADR-0023/0025). Absent ⇒ those plans fail CLOSED. */
+  readonly chainId?: number
   /**
    * The signing account. viem's `writeContract` requires an `account` unless the
    * wallet client was created with one bound; forwarded verbatim when set.
@@ -519,9 +528,14 @@ function readabilityWhere(
       { code: 'InvalidArgument' },
     )
   }
-  if (ctx.indexerAddress === undefined || ctx.edgeResolverAddress === undefined) {
+  if (
+    ctx.indexerAddress === undefined ||
+    ctx.edgeResolverAddress === undefined ||
+    ctx.fileViewAddress === undefined ||
+    ctx.chainId === undefined
+  ) {
     throw new EfsError(
-      `EFS write: a ${kind} plan requires ctx.indexerAddress (the EFSIndexer) and ctx.edgeResolverAddress (the EdgeResolver) — the gate must verify the target has an active mirror AND a contentHash before placement.`,
+      `EFS write: a ${kind} plan requires ctx.indexerAddress (the EFSIndexer), ctx.edgeResolverAddress (the EdgeResolver), ctx.fileViewAddress (the FileView) and ctx.chainId — the gate must verify the target has an active mirror the SDK follows AND a contentHash before placement.`,
       { code: 'InvalidArgument' },
     )
   }
@@ -531,6 +545,8 @@ function readabilityWhere(
     eas: ctx.easAddress,
     propertySchema,
     mirrorSchema,
+    fileView: ctx.fileViewAddress,
+    chainId: ctx.chainId,
   }
 }
 
