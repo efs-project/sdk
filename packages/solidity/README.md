@@ -10,12 +10,16 @@ EFS keys all content by **attester address** (`msg.sender` at EAS). This library
 
 ## Install
 
+`@efs/solidity` is not on npm, so `npm i @efs/solidity` installs nothing from this project. Pack it from source and install the tarball (from the repo root):
+
 ```bash
-npm i @efs/solidity
+(cd packages/solidity && pnpm pack)   # → packages/solidity/efs-solidity-0.0.0.tgz
+# then, in your app:
+npm i /path/to/efs-solidity-0.0.0.tgz
 ```
 
 The package declares `@ethereum-attestation-service/eas-contracts@1.7.1` as a dependency
-(so `npm i @efs/solidity` installs it into your `node_modules`) **and** ships a
+(so installing the tarball puts it in your `node_modules`) **and** ships a
 byte-identical vendored copy of the EAS interfaces under `vendor/` (so a Foundry project
 can compile standalone via a remapping, without relying on `node_modules` layout).
 

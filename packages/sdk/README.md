@@ -6,8 +6,14 @@ TypeScript SDK for the **Ethereum File System (EFS)** — read and write an on-c
 
 ## Install
 
+`@efs/sdk` is not on npm, so `npm i @efs/sdk` installs nothing from this project. Build it from source and install the packed tarball (from the repo root):
+
 ```bash
-npm i @efs/sdk viem
+pnpm install
+pnpm --filter @efs/sdk build
+(cd packages/sdk && pnpm pack)   # → packages/sdk/efs-sdk-0.0.0.tgz
+# then, in your app:
+npm i /path/to/efs-sdk-0.0.0.tgz viem
 ```
 
 `viem` is a peer dependency (ADR-0002) — the SDK is viem-native and pulls in no `ethers`.
