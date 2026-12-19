@@ -878,6 +878,52 @@ describe('makeMirrorsNs', () => {
       await expect(t.ns.remove(M2)).rejects.toBeInstanceOf(MirrorsNotFollowed)
     })
 
+    it('overlapping removes of one UID: a refused attempt keeps the claim of one that was sent', async () => {
+      // Codex on 673cdc5: attempt A starts first, attempt B (same UID) is sent, then A
+      // is definitely refused. A's cleanup must not drop B's in-flight revoke.
+      let refuseNext = false
+      let releaseA: (() => void) | undefined
+      const gateA = new Promise<void>((r) => {
+        releaseA = r
+      })
+      const revoked: Hex[] = []
+      const ns = makeMirrorsNs({
+        getDeployment: () => deployment,
+        publicClient: makeReadClient((fn, args) => {
+          if (fn === 'getAttestation') {
+            return {
+              schema: SCHEMAS.mirror,
+              refUID: DATA_UID,
+              attester: ATTESTER,
+              revocationTime: 0n,
+            }
+          }
+          if (fn === 'getReferencingBySchemaAndAttesterCount') return 2n
+          if (fn === 'getDataMirrors') return [row(M1, IPFS), row(M2, IPFS)]
+          throw new Error(`unexpected ${fn} ${String(args)}`)
+        }) as never,
+        submitContext: () => ({ ...makeSubmitCtx().ctx, attester: ATTESTER }),
+        attester: () => ATTESTER,
+        revoke: async (_schema, u) => {
+          if (refuseNext) {
+            refuseNext = false
+            await gateA // A's send resolves only after B was sent
+            throw new EfsError('no', { code: 'UserRejected' })
+          }
+          revoked.push(u)
+          return uid(0xfee)
+        },
+      })
+      refuseNext = true
+      const a = ns.remove(M1, { allowUnfollowedMirrors: true }).catch((e: unknown) => e)
+      await ns.remove(M1, { allowUnfollowedMirrors: true }) // B: sent
+      releaseA?.()
+      expect((await a) as EfsError).toBeInstanceOf(EfsError)
+      expect(revoked).toEqual([M1])
+      // B's revoke of M1 is in flight: M2 is the last followed mirror.
+      await expect(ns.remove(M2)).rejects.toBeInstanceOf(MirrorsNotFollowed)
+    })
+
     it("judges by the reader's window: a followed mirror below the newest 500 does not count", async () => {
       // raw = 600: the reader scans slots [100, 600). M2 (followed) sits at slot 10.
       const t = setup([row(M1, IPFS), row(M2, IPFS)], undefined, { raw: 600, slots: [550, 10] })

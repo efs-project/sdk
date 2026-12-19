@@ -232,7 +232,7 @@ async function assertRemoveKeepsReadable(
   dep: EfsDeployment,
   mirrorUID: Hex,
   remover: Address | undefined,
-  pending: ReadonlySet<string>,
+  pending: Pick<ReadonlySet<string>, 'has'>,
 ): Promise<void> {
   const att = await read<
     { schema?: Hex; refUID?: Hex; attester?: Address; revocationTime?: bigint } | undefined
@@ -276,9 +276,12 @@ async function assertRemoveKeepsReadable(
 
 /** Construct the `efs.mirrors.*` namespace bound to a client's deps. */
 export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
-  /** Mirror UIDs this client has sent (or is about to send) revokes for. The gate
-   * treats them as gone: a revoke is returned when sent, not when mined (ADR-0026). */
-  const pendingRemoves = new Set<string>()
+  /** Claims on mirror UIDs this client has sent (or is about to send) revokes for:
+   * one per remove attempt, so a refused attempt drops only its own claim, never one
+   * an overlapping remove of the same UID still holds. A UID with any claim counts as
+   * gone: a revoke is returned when sent, not when mined (ADR-0026). */
+  const claims = new Map<string, number>()
+  const pendingRemoves = { has: (key: string) => (claims.get(key) ?? 0) > 0 }
   return {
     add: async (dataUID, opts) => {
       const ctx = deps.submitContext()
@@ -315,10 +318,11 @@ export function makeMirrorsNs(deps: MirrorsNsDeps): MirrorsNs {
       // sees this one as gone (Promise.all over a DATA's mirrors cannot strand it).
       // An override revoke is reserved too: a later checked remove must count it.
       const key = mirrorUID.toLowerCase()
-      const wasPending = pendingRemoves.has(key)
-      pendingRemoves.add(key)
+      claims.set(key, (claims.get(key) ?? 0) + 1)
       const release = () => {
-        if (!wasPending) pendingRemoves.delete(key)
+        const left = (claims.get(key) ?? 1) - 1
+        if (left > 0) claims.set(key, left)
+        else claims.delete(key)
       }
       if (opts?.allowUnfollowedMirrors !== true) {
         try {
