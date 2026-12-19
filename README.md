@@ -13,7 +13,7 @@ The developer SDK for the **Ethereum File System (EFS)** — an on-chain filesys
 | [`packages/sdk`](./packages/sdk) | `@efs/sdk` | **TypeScript** — apps, scripts, agents reading/writing EFS off-chain. viem-native. |
 | [`packages/solidity`](./packages/solidity) | `@efs/solidity` | **Solidity** — a compile-in library so your *own contract* can read/write EFS. |
 
-Neither package is on npm, so `npm i @efs/sdk` and `npm i @efs/solidity` install nothing. To use them, build from source and install the packed tarballs:
+Neither package is on npm, so `npm i @efs/sdk` and `npm i @efs/solidity` install nothing from this project. To use them, build from source and install the packed tarballs:
 
 ```bash
 git clone https://github.com/efs-project/sdk.git && cd sdk
