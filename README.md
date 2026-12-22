@@ -1,6 +1,6 @@
 # EFS SDK
 
-> **This is the earlier EFS SDK, from EFS v1.** For new apps, use [sdk-v2](https://github.com/efs-project/sdk-v2). This repository uses the same package names as sdk-v2 (`@efs/sdk`, `@efs/solidity`), so check which one you have. EFS v2 lives in [contracts-v2](https://github.com/efs-project/contracts-v2), [sdk-v2](https://github.com/efs-project/sdk-v2) and [client-v2](https://github.com/efs-project/client-v2); start at [github.com/efs-project](https://github.com/efs-project).
+> **This is the earlier EFS SDK, from EFS v1. It was archived in December 2026 and is read-only.** For new apps, use [sdk-v2](https://github.com/efs-project/sdk-v2). This repository uses the same package names as sdk-v2 (`@efs/sdk`, `@efs/solidity`), so check which one you have. EFS v2 lives in [contracts-v2](https://github.com/efs-project/contracts-v2), [sdk-v2](https://github.com/efs-project/sdk-v2) and [client-v2](https://github.com/efs-project/client-v2); start at [github.com/efs-project](https://github.com/efs-project).
 
 The developer SDK for the **Ethereum File System (EFS)** — an on-chain filesystem built on [EAS](https://attest.org) attestations.
 
